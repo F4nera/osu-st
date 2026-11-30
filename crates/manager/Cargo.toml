@@ -1,0 +1,33 @@
+[package]
+name = "osu-st"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "osu-st"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = "0.4"
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+st-core.workspace = true
+
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+] }
+egui = "0.37"
+image = { version = "0.25", default-features = false, features = ["ico", "png", "bmp", "jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+rfd = "0.18"

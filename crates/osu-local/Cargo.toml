@@ -1,0 +1,41 @@
+[package]
+name = "osu-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "osu_local"
+path = "src/lib.rs"
+
+[[bin]]
+name = "osu-gate"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+st-core.workspace = true
+url.workspace = true
+
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
+flate2 = "1"
+md5 = "0.7"
+rosu-pp = "4.0.1"
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+    "gzip",
+] }
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
