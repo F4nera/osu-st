@@ -366,6 +366,16 @@ pub async fn import_osz_bytes(
     let now = chrono::Utc::now();
     let now_timestamp = now.timestamp();
     let now_string = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let _writer = IMPORT_WRITE.lock().await;
+    let status = if config.managed_local {
+        if config.local_status_source.is_empty() {
+            2
+        } else {
+            0
+        }
+    } else {
+        status
+    };
     let mut transaction = pool.begin().await?;
 
     let mut local_set_id: Option<i64> =
@@ -445,7 +455,7 @@ pub async fn import_osz_bytes(
         std::fs::write(osu_dir.join(format!("{}.osu", parsed.md5)), &bytes)?;
 
         if let Some((_map_id, frozen)) = existing {
-            if frozen == 0 {
+            if frozen == 0 && !config.managed_local {
                 sqlx::query(
                     "UPDATE maps SET status = ?, status_checked_at = ?, akatsuki_id = ?, \
                      filename = ?, last_update = ? WHERE md5 = ? AND frozen = 0",
@@ -465,7 +475,7 @@ pub async fn import_osz_bytes(
             continue;
         }
 
-        let map_id = if parsed.akatsuki_id > 0 {
+        let map_id = if !config.managed_local && parsed.akatsuki_id > 0 {
             parsed.akatsuki_id
         } else {
             sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) + 1 FROM maps")

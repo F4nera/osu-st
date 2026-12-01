@@ -54,6 +54,13 @@ struct LogEntry {
 /// check succeeded, the round-trip time in milliseconds.
 type ApiCheckMessage = (Result<String, String>, Option<u64>);
 
+struct LocalPlayerResult {
+    profile_id: String,
+    form: crate::local_server::PlayerForm,
+    register: bool,
+    outcome: Result<(), String>,
+}
+
 pub struct App {
     config: AppConfig,
     lang: Lang,
@@ -77,6 +84,10 @@ pub struct App {
     display_text: HashMap<(String, &'static str), String>,
     local_server: crate::local_server::View,
     local_add_menu_open: bool,
+    local_form_profile: String,
+    local_registration: crate::local_server::PlayerForm,
+    local_login: crate::local_server::PlayerForm,
+    local_player_rx: Option<Receiver<LocalPlayerResult>>,
 }
 
 impl App {
@@ -124,6 +135,10 @@ impl App {
             display_text: HashMap::new(),
             local_server: Default::default(),
             local_add_menu_open: false,
+            local_form_profile: String::new(),
+            local_registration: Default::default(),
+            local_login: Default::default(),
+            local_player_rx: None,
         };
 
         app.note(
@@ -515,6 +530,17 @@ impl App {
             return;
         }
         let local_domain = st_core::config::GATEWAY_DOMAIN;
+        if profile.local.is_some() && self.local_player_rx.is_some() {
+            self.note(
+                tr(
+                    self.lang,
+                    "Подожди сохранения входа.",
+                    "Wait for the login to be saved.",
+                ),
+                false,
+            );
+            return;
+        }
         if profile
             .local
             .as_ref()
@@ -523,8 +549,8 @@ impl App {
             self.note(
                 tr(
                     self.lang,
-                    "Укажи ник и пароль локального игрока.",
-                    "Set the local player's nickname and password.",
+                    "Создай игрока или сохрани его вход в настройках Local.",
+                    "Create a player or save their login in Local settings.",
                 ),
                 true,
             );
@@ -1065,30 +1091,6 @@ impl App {
                     ui.end_row();
 
                     if let Some(local) = profile.local.as_mut() {
-                        form_label(ui, tr(lang, "Никнейм", "Nickname"));
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut local.nickname)
-                                    .desired_width(300.0),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        form_label(ui, tr(lang, "Пароль", "Password"));
-                        let mut password = local.password.clone().unwrap_or_default();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut password)
-                                    .password(true)
-                                    .desired_width(300.0),
-                            )
-                            .changed()
-                        {
-                            local.password = (!password.is_empty()).then_some(password);
-                            changed = true;
-                        }
-                        ui.end_row();
-
                         form_label(ui, tr(lang, "Аватар", "Avatar"));
                         ui.horizontal(|ui| {
                             if ui.button(tr(lang, "Выбрать файл", "Choose file")).clicked()
@@ -1374,15 +1376,193 @@ impl App {
                 self.pending_delete = Some(id);
             }
         }
-        ui.add_space(12.0);
-        self.launch_card(ui);
-        if self
+        let local_id = self
             .config
             .active()
-            .is_none_or(|profile| profile.local.is_none())
-        {
+            .filter(|profile| profile.local.is_some())
+            .map(|profile| profile.id.clone());
+        if let Some(id) = &local_id {
+            if self.local_form_profile != *id {
+                self.local_form_profile.clone_from(id);
+                self.local_registration = Default::default();
+                self.local_login = Default::default();
+            }
             ui.add_space(12.0);
+            self.local_registration_card(ui, id);
+        }
+        ui.add_space(12.0);
+        self.launch_card(ui);
+        ui.add_space(12.0);
+        if let Some(id) = &local_id {
+            self.local_login_card(ui, id);
+        } else {
             self.login_card(ui);
+        }
+    }
+
+    fn local_registration_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let lang = self.lang;
+        let mut register = false;
+        card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr(lang, "Регистрация игрока", "Player registration"))
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            self.local_registration
+                .fields(ui, lang, "local_registration");
+            ui.add_space(8.0);
+            register = ui
+                .add_enabled(
+                    self.local_player_rx.is_none()
+                        && self.gateway.is_none()
+                        && self.local_registration.is_complete(),
+                    egui::Button::new(tr(lang, "Создать", "Create")),
+                )
+                .clicked();
+        });
+        if register {
+            let form = std::mem::take(&mut self.local_registration);
+            self.save_local_player(id, form, true);
+        }
+    }
+
+    fn local_login_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let lang = self.lang;
+        let saved_name = self
+            .config
+            .profile(id)
+            .and_then(|profile| profile.local.as_ref())
+            .and_then(|local| local.credentials())
+            .map(|(name, _)| name.to_owned());
+        let enabled = self.local_player_rx.is_none() && self.gateway.is_none();
+        let mut save = false;
+        let mut forget = false;
+        card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr(lang, "Вход osu!", "osu! login"))
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            if let Some(name) = &saved_name {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{} · {name}",
+                        tr(lang, "Сохранён вход", "Saved login")
+                    ));
+                    forget = ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(tr(lang, "Забыть вход", "Forget login")),
+                        )
+                        .clicked();
+                });
+            } else {
+                ui.label(tr(lang, "Вход ещё не сохранён.", "No saved login yet."));
+            }
+            egui::CollapsingHeader::new(tr(lang, "Сохранить вход игрока", "Save player login"))
+                .id_salt(id)
+                .default_open(saved_name.is_none())
+                .show(ui, |ui| {
+                    self.local_login.fields(ui, lang, "local_saved_login");
+                    ui.add_space(8.0);
+                    save = ui
+                        .add_enabled(
+                            enabled && self.local_login.is_complete(),
+                            egui::Button::new(tr(lang, "Сохранить вход", "Save login")),
+                        )
+                        .clicked();
+                });
+        });
+        if forget {
+            if let Some(local) = self
+                .config
+                .profile_mut(id)
+                .and_then(|profile| profile.local.as_mut())
+            {
+                local.nickname.clear();
+                local.password = None;
+                self.dirty = true;
+            }
+        }
+        if save {
+            let form = std::mem::take(&mut self.local_login);
+            self.save_local_player(id, form, false);
+        }
+    }
+
+    fn save_local_player(
+        &mut self,
+        id: &str,
+        mut form: crate::local_server::PlayerForm,
+        register: bool,
+    ) {
+        form.name = form.name.trim().to_owned();
+        let profile_id = id.to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.local_player_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome =
+                crate::local_server::save_player(&profile_id, &form.name, &form.password, register)
+                    .map_err(|error| error.to_string());
+            let _ = tx.send(LocalPlayerResult {
+                profile_id,
+                form,
+                register,
+                outcome,
+            });
+        });
+    }
+
+    fn poll_local_player(&mut self) {
+        let Some(rx) = &self.local_player_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.local_player_rx = None;
+                return;
+            }
+        };
+        self.local_player_rx = None;
+        match result.outcome {
+            Ok(()) => {
+                if let Some(local) = self
+                    .config
+                    .profile_mut(&result.profile_id)
+                    .and_then(|profile| profile.local.as_mut())
+                {
+                    local.nickname = result.form.name;
+                    local.password = Some(result.form.password);
+                    self.dirty = true;
+                }
+                self.note(
+                    if result.register {
+                        tr(
+                            self.lang,
+                            "Игрок создан, вход сохранён.",
+                            "Player created and login saved.",
+                        )
+                    } else {
+                        tr(self.lang, "Вход сохранён.", "Login saved.")
+                    },
+                    false,
+                );
+            }
+            Err(error) => {
+                if self.local_form_profile == result.profile_id {
+                    if result.register {
+                        self.local_registration = result.form;
+                    } else {
+                        self.local_login = result.form;
+                    }
+                }
+                self.note(error, true);
+            }
         }
     }
 
@@ -1970,6 +2150,15 @@ impl App {
                     });
                     ui.end_row();
                 });
+            ui.add_space(10.0);
+            changed |= ui.checkbox(
+                &mut self.config.import_local_replays,
+                tr(lang, "Сохранять Relax и Autopilot в локальные рекорды osu!", "Save Relax and Autopilot to local osu! scores"),
+            ).on_hover_text(tr(
+                lang,
+                "Для профиля Local. Шлюз импортирует завершённые прохождения с реплеем, когда игра свободна.",
+                "For Local profiles. Completed plays with a replay are imported when the game is idle.",
+            )).changed();
         });
 
         ui.add_space(12.0);
@@ -2217,6 +2406,7 @@ impl eframe::App for App {
             self.connect(true);
         }
         self.poll_logs();
+        self.poll_local_player();
         self.poll_api();
         self.check_gateway();
         self.poll_update_restart();

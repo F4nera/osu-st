@@ -1,22 +1,117 @@
-name: Rust
+name: Windows build and release
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
+    tags: ['v*.*.*']
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
+  RUST_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
+  RUST_TARGET: x86_64-pc-windows-msvc
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 50
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up the Windows SDK and build both programs
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) { throw 'Visual Studio C++ tools were not found.' }
+          $devCmd = Join-Path $install 'Common7/Tools/VsDevCmd.bat'
+          cmd.exe /d /c ('call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devCmd) | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command rc.exe -ErrorAction Stop | Out-Null
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $gateway = 'crates/gateway/Cargo.toml'
+          $gatewayTarget = 'target/gateway'
+          cargo "+$env:RUST_TOOLCHAIN" build --locked --release --target $env:RUST_TARGET --manifest-path $gateway --target-dir $gatewayTarget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_TOOLCHAIN" build --locked --release --target $env:RUST_TARGET --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $gatewayExe = "$gatewayTarget/$env:RUST_TARGET/release/osu-local.exe"
+          Copy-Item -LiteralPath $gatewayExe -Destination 'crates/gateway/prebuilt/osu-gate.exe' -Force
+          cargo "+$env:RUST_TOOLCHAIN" test --locked --release --target $env:RUST_TARGET --manifest-path $gateway --target-dir $gatewayTarget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_TOOLCHAIN" test --locked --release --target $env:RUST_TARGET --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the Windows ZIP
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory -Path 'dist/package' -Force
+          $manager = "target/$env:RUST_TARGET/release/osu-st.exe"
+          $gateway = "target/gateway/$env:RUST_TARGET/release/osu-local.exe"
+          $managerFile = Join-Path $stage.FullName 'osu-st.exe'
+          $gatewayFile = Join-Path $stage.FullName 'osu-gate.exe'
+          Copy-Item -LiteralPath $manager -Destination $managerFile
+          Copy-Item -LiteralPath $gateway -Destination $gatewayFile
+          $archivePath = 'dist/osu-st-windows-x64.zip'
+          Compress-Archive -LiteralPath $managerFile,$gatewayFile -DestinationPath $archivePath -Force
+
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archivePath).Path)
+          try {
+            $entries = $archive.Entries.FullName | Sort-Object
+            if (($entries -join ',') -ne 'osu-gate.exe,osu-st.exe') {
+              throw "Unexpected ZIP contents: $($entries -join ', ')"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+      - name: Upload the Windows ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/osu-st-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the tested ZIP
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: osu-st-windows-x64.zip
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          **Windows x64.** Распакуйте оба EXE в одну папку и запустите `osu-st.exe`.
+          Для работы нужен установленный osu!stable.
+          EOF
+          gh release create "$RELEASE_TAG" osu-st-windows-x64.zip \
+            --verify-tag --title "osu!ST $RELEASE_TAG" --notes-file release-notes.md --generate-notes

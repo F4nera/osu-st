@@ -15,11 +15,13 @@ use axum::Router;
 
 use crate::state::AppState;
 
-/// Logs every request so a failing osu!stable login is visible in the manager
-/// journal: which endpoint the client actually reached and what it got back.
+/// Record request outcomes while keeping routine successful polls at debug level.
 async fn access_log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let is_bancho_poll = method == axum::http::Method::POST
+        && path == "/"
+        && request.headers().contains_key("osu-token");
     let query = request.uri().query().map(|value| {
         value
             .split('&')
@@ -43,8 +45,7 @@ async fn access_log(request: Request, next: Next) -> Response {
     let status = response.status();
     let elapsed = started.elapsed().as_millis();
 
-    // The manager polls status every ~1.4 s; keep that out of the journal.
-    if path == "/admin/status" {
+    if status.is_success() && (is_bancho_poll || path == "/admin/status") {
         tracing::debug!("{method} {path} -> {status} ({elapsed} ms)");
     } else if let Some(query) = query {
         tracing::info!("{method} {path}?{query} -> {status} ({elapsed} ms)");
@@ -96,12 +97,15 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// Local gateway mode keeps only osu!Direct endpoints on this server and sends
 /// all other game requests to their matching official osu! host.
 pub fn gateway_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let remote = Router::new()
         .route("/web/osu-search.php", get(web::search))
         .route("/web/osu-search-set.php", get(web::search_set))
         .route("/d/{set_id}", get(web::get_osz))
-        .route("/admin/status", get(admin::status))
         .fallback(gateway::forward)
         .layer(middleware::from_fn(access_log))
+        .with_state(state.clone());
+    Router::new()
+        .route("/admin/status", get(admin::status))
+        .fallback(move |request: Request| gateway::dispatch(request, remote.clone()))
         .with_state(state)
 }

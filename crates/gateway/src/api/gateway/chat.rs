@@ -82,7 +82,7 @@ struct ChatPayload<'a> {
 
 /// Rewrites only server-originated chat messages (Bancho packet 7).
 pub(super) fn rewrite_server_messages(bytes: &[u8], profile: &GatewayProfile) -> Vec<u8> {
-    transform_messages(bytes, profile, Direction::ServerToClient).0
+    transform_messages(bytes, profile, Direction::ServerToClient, false).0
 }
 
 /// Rewrites client chat links and extracts local PP commands.
@@ -90,7 +90,14 @@ pub(super) fn process_client_messages(
     bytes: &[u8],
     profile: &GatewayProfile,
 ) -> (Vec<u8>, Vec<Command>) {
-    transform_messages(bytes, profile, Direction::ClientToServer)
+    transform_messages(bytes, profile, Direction::ClientToServer, false)
+}
+
+pub(super) fn process_local_messages(
+    bytes: &[u8],
+    profile: &GatewayProfile,
+) -> (Vec<u8>, Vec<Command>) {
+    transform_messages(bytes, profile, Direction::ClientToServer, true)
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +110,7 @@ fn transform_messages(
     bytes: &[u8],
     profile: &GatewayProfile,
     direction: Direction,
+    local: bool,
 ) -> (Vec<u8>, Vec<Command>) {
     if !wire::is_valid_stream(bytes) {
         tracing::warn!("left malformed Bancho packet stream unchanged");
@@ -191,6 +199,10 @@ fn transform_messages(
                 } else if keyword.eq_ignore_ascii_case("!help") {
                     Command::Help
                 } else {
+                    if local {
+                        output.extend_from_slice(packet.raw);
+                        continue;
+                    }
                     Command::Unknown
                 };
                 commands.push(command);

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -77,10 +78,10 @@ fn parse_login(body: &[u8]) -> Option<LoginData> {
     })
 }
 
-async fn fetch_stats(pool: &SqlitePool, user_id: i64, mode: Mode) -> UserStats {
+async fn fetch_stats(pool: &SqlitePool, user_id: i64, mode: i64) -> UserStats {
     sqlx::query_as::<_, UserStats>("SELECT * FROM stats WHERE userid = ? AND mode = ?")
         .bind(user_id)
-        .bind(mode as i64)
+        .bind(mode)
         .fetch_optional(pool)
         .await
         .ok()
@@ -88,9 +89,21 @@ async fn fetch_stats(pool: &SqlitePool, user_id: i64, mode: Mode) -> UserStats {
         .unwrap_or_default()
 }
 
-async fn panel(pool: &SqlitePool, session: &Session) -> Vec<u8> {
-    let mode = session.mode().await;
-    let stats = fetch_stats(pool, session.user_id as i64, mode).await;
+async fn session_stats(state: &AppState, session: &Session) -> UserStats {
+    let mode = {
+        let status = session.status.lock().await;
+        let mode = status.mode as i64;
+        if state.config.managed_local {
+            crate::local_server::score_mode(mode, status.mods as i64)
+        } else {
+            mode
+        }
+    };
+    fetch_stats(&state.pool, session.user_id as i64, mode).await
+}
+
+async fn panel(state: &AppState, session: &Session) -> Vec<u8> {
+    let stats = session_stats(state, session).await;
     packets::user_panel(session, &stats).await
 }
 
@@ -108,7 +121,7 @@ fn login_error(token: &str, message: &str) -> Response {
     response
 }
 
-async fn login(state: Arc<AppState>, body: Bytes) -> Response {
+pub(crate) async fn login(state: Arc<AppState>, body: Bytes) -> Response {
     let Some(data) = parse_login(&body) else {
         return login_error("invalid-request", "Please restart your osu! and try again.");
     };
@@ -116,7 +129,7 @@ async fn login(state: Arc<AppState>, body: Bytes) -> Response {
     let user = sqlx::query_as::<_, User>(
         "SELECT * FROM users WHERE lower(safe_username) = lower(?) LIMIT 1",
     )
-    .bind(data.username.replace(' ', "_"))
+    .bind(data.username.to_lowercase().replace(' ', "_"))
     .fetch_optional(&state.pool)
     .await;
 
@@ -250,11 +263,16 @@ async fn login(state: Arc<AppState>, body: Bytes) -> Response {
         }));
     }
 
-    response_data.extend(panel(&state.pool, &session).await);
+    response_data.extend(panel(&state, &session).await);
+    if state.config.managed_local {
+        if let Some(previous) = state.session_by_user(session.user_id).await {
+            state.remove_session(&previous.token).await;
+        }
+    }
     state.add_session(session.clone()).await;
 
     // send everyone else to us, and us to everyone else
-    let self_panel = panel(&state.pool, &session).await;
+    let self_panel = panel(&state, &session).await;
     let others = state.online_sessions().await;
     let online_count = others.len();
     for other in others.iter() {
@@ -262,7 +280,7 @@ async fn login(state: Arc<AppState>, body: Bytes) -> Response {
             continue;
         }
         other.enqueue(&self_panel).await;
-        response_data.extend(panel(&state.pool, other).await);
+        response_data.extend(panel(&state, other).await);
     }
 
     tracing::info!("{} logged in ({} online)", session.username, online_count);
@@ -274,6 +292,12 @@ async fn login(state: Arc<AppState>, body: Bytes) -> Response {
     response
 }
 
+fn keepalive_only(body: &[u8]) -> bool {
+    const PING: [u8; 7] = [MessageType::Ping as u8, 0, 0, 0, 0, 0, 0];
+    let packets = body.chunks_exact(PING.len());
+    packets.remainder().is_empty() && packets.into_iter().all(|packet| packet == PING)
+}
+
 async fn poll(state: Arc<AppState>, token: &str, body: Bytes) -> Response {
     let Some(session) = state.session_by_token(token).await else {
         let mut data = Message::serialize(Alert {
@@ -282,6 +306,14 @@ async fn poll(state: Arc<AppState>, token: &str, body: Bytes) -> Response {
         data.extend(Message::serialize(Restart { milliseconds: 0 }));
         return (StatusCode::OK, data).into_response();
     };
+
+    if state.config.managed_local && keepalive_only(&body) {
+        let mut data = session.wait_and_drain(Duration::from_millis(250)).await;
+        for _ in body.chunks_exact(7) {
+            data.extend(packets::pong());
+        }
+        return (StatusCode::OK, data).into_response();
+    }
 
     let mut offset = 0usize;
     while offset + 7 <= body.len() {
@@ -339,12 +371,12 @@ async fn handle_packet(
                 status.map_id = packet.action.beatmap_id;
                 drop(status);
 
-                let panel = panel(&state.pool, session).await;
+                let panel = panel(&state, session).await;
                 state.broadcast(&panel, Some(session.user_id)).await;
             }
         }
         MessageType::UpdateStatsRequest => {
-            let panel = panel(&state.pool, session).await;
+            let panel = panel(&state, session).await;
             session.enqueue(&panel).await;
         }
         MessageType::UserStatsRequest => {
@@ -364,14 +396,14 @@ async fn handle_packet(
         MessageType::RequestAllPresences => {
             let _ = RequestAllPresences::read_from(&mut reader);
             for other in state.online_sessions().await {
-                let panel = panel(&state.pool, &other).await;
+                let panel = panel(&state, &other).await;
                 session.enqueue(&panel).await;
             }
         }
         MessageType::ReceiveUpdates => {
             if let Ok(_packet) = ReceiveUpdates::read_from(&mut reader) {
                 for other in state.online_sessions().await {
-                    let panel = panel(&state.pool, &other).await;
+                    let panel = panel(&state, &other).await;
                     session.enqueue(&panel).await;
                 }
             }
@@ -436,7 +468,7 @@ async fn handle_packet(
 
 async fn send_user_panel(state: &Arc<AppState>, session: &Arc<Session>, user_id: i32) {
     if let Some(target) = state.session_by_user(user_id).await {
-        let panel = panel(&state.pool, &target).await;
+        let panel = panel(&state, &target).await;
         session.enqueue(&panel).await;
     }
 }
@@ -589,8 +621,7 @@ async fn run_command(state: &Arc<AppState>, session: &Arc<Session>, text: &str) 
             Some(format!("{count} player(s) online."))
         }
         "stats" => {
-            let mode = session.mode().await;
-            let stats = fetch_stats(&state.pool, session.user_id as i64, mode).await;
+            let stats = session_stats(state, session).await;
             Some(format!(
                 "{}: {:.2}pp | {:.2}% | {} plays | rank #{}",
                 session.username, stats.pp, stats.acc, stats.plays, stats.rank

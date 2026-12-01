@@ -3,10 +3,13 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::{config::Config, state::AppState};
+use axum::body::to_bytes;
 use axum::http::{header, HeaderMap, HeaderValue};
+use axum::Router;
 use bancho_protocol::messages::server::Restart;
 use bancho_protocol::messages::{Message, MessageType};
 
@@ -16,7 +19,28 @@ mod credentials;
 use credentials::LoginRequest;
 
 type Credentials = (String, String);
-static PROFILE_USERS: OnceLock<Vec<Option<String>>> = OnceLock::new();
+static ACCOUNTS: OnceLock<Vec<Account>> = OnceLock::new();
+
+#[derive(Default, serde::Deserialize)]
+struct Account {
+    remote_user: Option<String>,
+    local: Option<LocalAccount>,
+}
+
+#[derive(serde::Deserialize)]
+struct LocalAccount {
+    name: String,
+    password_hash: String,
+    avatar: Option<String>,
+    status_source: String,
+    #[serde(skip)]
+    runtime: tokio::sync::OnceCell<LocalRuntime>,
+}
+
+pub(super) struct LocalRuntime {
+    pub state: Arc<AppState>,
+    pub router: Router,
+}
 static SESSION: Mutex<Session> = Mutex::new(Session::new());
 static TRACE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -143,26 +167,63 @@ pub(super) struct PreparedLogin {
 }
 
 pub(super) fn initialize(count: usize) -> anyhow::Result<()> {
-    // The second item is the game's encrypted config value. Network logins
-    // must come from a previously accepted request, never from that value.
-    let accounts: Vec<Option<(String, serde::de::IgnoredAny)>> =
+    let accounts: Vec<Account> =
         serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))?;
     anyhow::ensure!(
         accounts.len() == count && count != 0,
         "gateway profile input mismatch"
     );
-    PROFILE_USERS
-        .set(
-            accounts
-                .into_iter()
-                .map(|entry| entry.map(|(name, _)| name))
-                .collect(),
-        )
+    ACCOUNTS
+        .set(accounts)
         .map_err(|_| anyhow::anyhow!("gateway sessions already initialized"))
 }
 
+pub(super) async fn local_runtime(index: usize) -> anyhow::Result<&'static LocalRuntime> {
+    let account =
+        local_account(index).ok_or_else(|| anyhow::anyhow!("missing local player settings"))?;
+    account
+        .runtime
+        .get_or_try_init(|| async move {
+            let profile = &profiles()[index];
+            let mut config = Config::from_env();
+            config.gateway_mode = false;
+            config.managed_local = true;
+            config.local_status_source = account.status_source.clone();
+            config.data_dir = st_core::paths::local_server_dir(&profile.id);
+            config.beatmaps_dir = config.data_dir.join("beatmaps");
+            config.database_url = format!(
+                "sqlite://{}/osu.db",
+                config.data_dir.display().to_string().replace('\\', "/")
+            );
+            let pool = crate::db::connect(&config).await?;
+            crate::local_server::prepare_player(
+                &config,
+                &pool,
+                &account.name,
+                &account.password_hash,
+                account.avatar.as_deref(),
+            )
+            .await?;
+            crate::local_server::index_songs(config.clone(), pool.clone());
+            let state = AppState::new(config, pool);
+            let router = crate::api::router(state.clone());
+            Ok(LocalRuntime { state, router })
+        })
+        .await
+}
+
+fn local_account(index: usize) -> Option<&'static LocalAccount> {
+    ACCOUNTS.get()?.get(index)?.local.as_ref()
+}
+
+fn local_login_body(index: usize, original: &[u8]) -> Option<Vec<u8>> {
+    let local = local_account(index)?;
+    let client = std::str::from_utf8(original).ok()?.splitn(3, '\n').nth(2)?;
+    Some(format!("{}\n{}\n{client}", local.name, local.password_hash).into_bytes())
+}
+
 pub(super) fn route() -> Option<(usize, bool)> {
-    PROFILE_USERS.get()?;
+    ACCOUNTS.get()?;
     let session = SESSION.lock().unwrap();
     Some((session.index, session.active_web_login.is_some()))
 }
@@ -182,15 +243,54 @@ pub(super) fn leaderboard_login(
             username,
             password,
             None,
-            &[profile_alias(0), profile_alias(index)],
+            &[&profile_alias(0), &profile_alias(index)],
         )
         .then(|| target_login.clone())
 }
 
-fn profile_alias(index: usize) -> &'static str {
+pub(super) fn local_score_token(index: usize, password: &str) -> Option<HeaderValue> {
+    let session = SESSION.lock().unwrap();
+    if session.index != index || password.is_empty() {
+        return None;
+    }
+    let (_, known_password) = session
+        .active_web_login
+        .as_ref()
+        .or(session.client_login.as_ref())?;
+    if password != known_password {
+        return None;
+    }
+    session.token.clone()
+}
+
+pub(super) fn local_web_login(
+    index: usize,
+    username: &str,
+    password: &str,
+    alias: &str,
+) -> Option<Credentials> {
+    let account = local_account(index)?;
+    let target = (account.name.clone(), account.password_hash.clone());
+    let session = SESSION.lock().unwrap();
+    if session.index != index {
+        return None;
+    }
+    session
+        .accepts_login(
+            username,
+            password,
+            Some(&target),
+            &[alias, &profile_alias(0)],
+        )
+        .then_some(target)
+}
+
+fn profile_alias(index: usize) -> String {
     profiles()
         .get(index)
-        .map(|profile| profile.local_nickname.as_str())
+        .map(|profile| {
+            super::profile::effective(profile, super::current_user_id(profile)).local_nickname
+        })
         .unwrap_or_default()
 }
 
@@ -244,7 +344,7 @@ impl LoginRequest {
 }
 
 pub(super) fn login_body(index: usize, original: &[u8]) -> Option<Vec<u8>> {
-    let users = PROFILE_USERS.get()?;
+    let accounts = ACCOUNTS.get()?;
     let session = SESSION.lock().unwrap();
     if session.index != index {
         return None;
@@ -257,14 +357,17 @@ pub(super) fn login_body(index: usize, original: &[u8]) -> Option<Vec<u8>> {
         &username,
         &password,
         None,
-        &[profile_alias(0), profile_alias(index)],
+        &[&profile_alias(0), &profile_alias(index)],
     ) {
         return None;
+    }
+    if profiles().get(index)?.is_local {
+        return local_login_body(index, original);
     }
     if index == 0 {
         return Some(session.native_request.as_ref()?.body.as_bytes().to_vec());
     }
-    let expected_name = users.get(index)?.as_deref()?;
+    let expected_name = accounts.get(index)?.remote_user.as_deref()?;
     let login = credentials::for_profile(profiles().get(index)?, expected_name)?;
     Some(login.body.into_bytes())
 }
@@ -273,9 +376,9 @@ pub(super) fn take_prepared(original: &[u8]) -> Option<PreparedLogin> {
     let mut session = SESSION.lock().unwrap();
     let target = session.pending.as_ref()?.index;
     let aliases = [
-        profile_alias(0),
-        profile_alias(session.index),
-        profile_alias(target),
+        &*profile_alias(0),
+        &*profile_alias(session.index),
+        &*profile_alias(target),
     ];
     session.acknowledge(original, &aliases)
 }
@@ -303,7 +406,9 @@ pub(super) fn save_login(
             session.client_login.as_ref(),
             session.native_request.as_ref(),
         ) {
-            credentials::remember(profile, login, request);
+            if !profile.is_local {
+                credentials::remember(profile, login, request);
+            }
         }
     }
 }
@@ -325,7 +430,7 @@ pub(super) async fn switch(name: &str, headers: &HeaderMap) -> Vec<u8> {
 }
 
 async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'static str> {
-    let users = PROFILE_USERS
+    let accounts = ACCOUNTS
         .get()
         .ok_or("Переключение доступно при запуске через osu!ST.")?;
     if name.is_empty() {
@@ -356,16 +461,72 @@ async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'sta
         {
             return Err("Переключение уже выполняется.");
         }
-        let request = if index == 0 {
+        let request = if target.is_local || index == 0 {
             session.native_request.clone()
         } else {
-            users[index]
+            accounts[index]
+                .remote_user
                 .as_deref()
                 .and_then(|username| credentials::for_profile(target, username))
         }
         .ok_or("Открой этот профиль через менеджер и один раз войди в osu!.")?;
         (session.generation, request)
     };
+    let login = if target.is_local {
+        prepare_local_login(index, request.body.as_bytes()).await?
+    } else {
+        prepare_remote_login(index, request).await?
+    };
+    let mut session = SESSION.lock().unwrap();
+    if session.generation != generation
+        || session
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Instant::now() <= pending.expires)
+    {
+        return Err("Состояние входа изменилось. Повтори команду.");
+    }
+    session.pending = Some(login);
+    trace(format_args!(
+        "target login accepted; awaiting client reconnect"
+    ));
+    Ok(target.name.clone())
+}
+
+async fn prepare_local_login(index: usize, original: &[u8]) -> Result<PreparedLogin, &'static str> {
+    let body = local_login_body(index, original)
+        .ok_or("Заполни ник и пароль локального профиля в osu!ST.")?;
+    let web_login = credentials(&body).ok_or("Не удалось подготовить локальный вход.")?;
+    let runtime = local_runtime(index).await.map_err(|error| {
+        tracing::warn!(%error, "could not start target local profile");
+        "Не удалось открыть базу локального профиля."
+    })?;
+    let response = crate::api::bancho::login(runtime.state.clone(), body.into()).await;
+    let token = response
+        .headers()
+        .get("cho-token")
+        .cloned()
+        .ok_or("Локальный сервер не подтвердил вход.")?;
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .map_err(|_| "Не удалось прочитать ответ локального сервера.")?;
+    if !accepted_login(&bytes) {
+        return Err("Локальный сервер не подтвердил вход.");
+    }
+    Ok(PreparedLogin {
+        index,
+        username: web_login.0.clone(),
+        token,
+        bytes: bytes.to_vec(),
+        web_login,
+        expires: Instant::now() + Duration::from_secs(30),
+    })
+}
+
+async fn prepare_remote_login(
+    index: usize,
+    request: LoginRequest,
+) -> Result<PreparedLogin, &'static str> {
     let web_login = credentials(request.body.as_bytes())
         .ok_or("Сохранённый запрос входа этого профиля недоступен.")?;
     let username = web_login.0.clone();
@@ -374,7 +535,7 @@ async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'sta
         "checking upstream login for profile index {index} at {}",
         request.host
     ));
-    let login = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut outgoing = agent()
             .post(&url)
             .timeout(Duration::from_secs(12))
@@ -438,21 +599,7 @@ async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'sta
         })
     })
     .await
-    .map_err(|_| "Не удалось завершить вход.")??;
-    let mut session = SESSION.lock().unwrap();
-    if session.generation != generation
-        || session
-            .pending
-            .as_ref()
-            .is_some_and(|pending| Instant::now() <= pending.expires)
-    {
-        return Err("Состояние входа изменилось. Повтори команду.");
-    }
-    session.pending = Some(login);
-    trace(format_args!(
-        "upstream login accepted; awaiting client reconnect"
-    ));
-    Ok(target.name.clone())
+    .map_err(|_| "Не удалось завершить вход.")?
 }
 
 #[cfg(test)]

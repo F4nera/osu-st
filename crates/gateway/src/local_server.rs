@@ -15,31 +15,136 @@ static MAP_LOOKUPS: [tokio::sync::Mutex<()>; 16] =
 pub async fn prepare(config: &Config, pool: &SqlitePool) -> Result<()> {
     let (name, password, avatar): (String, String, Option<String>) =
         serde_json::from_reader(std::io::stdin().lock()).context("read local player settings")?;
+    let hash = format!("{:x}", md5::compute(password));
+    prepare_player(config, pool, &name, &hash, avatar.as_deref()).await
+}
+
+pub fn score_mode(mode: i64, mods: i64) -> i64 {
+    match (mode, mods) {
+        (0, mods) if mods & (1 << 7) != 0 => 4,
+        (0, mods) if mods & (1 << 13) != 0 => 8,
+        _ => mode,
+    }
+}
+
+fn safe_username(name: &str) -> String {
+    name.trim().to_lowercase().replace(' ', "_")
+}
+
+fn validate_login(name: &str, secret: &str) -> Result<()> {
     anyhow::ensure!(
-        !name.is_empty() && !name.contains(['\r', '\n']) && !password.is_empty(),
+        !name.trim().is_empty() && !name.contains(['\r', '\n']) && valid_checksum(secret),
         "invalid local player settings"
     );
-    let secret = format!("{:x}", md5::compute(password));
-    let existing: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = 2")
+    Ok(())
+}
+
+pub async fn register_player(pool: &SqlitePool, name: &str, secret: &str) -> Result<i64> {
+    validate_login(name, secret)?;
+    let password = bcrypt::hash(secret, 10)?;
+    let result = sqlx::query_scalar(
+        "INSERT INTO users (id, username, safe_username, password_hash, priv, created_at)
+         VALUES ((SELECT MAX(COALESCE(MAX(id), 1), 1) + 1 FROM users), ?, ?, ?, 1, ?) RETURNING id",
+    )
+    .bind(name.trim())
+    .bind(safe_username(name))
+    .bind(password)
+    .bind(chrono::Utc::now().timestamp())
+    .fetch_one(pool)
+    .await;
+    match result {
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|db| db.is_unique_violation()) =>
+        {
+            anyhow::bail!("A player with this nickname already exists");
+        }
+        other => Ok(other?),
+    }
+}
+
+pub async fn check_player(pool: &SqlitePool, name: &str, secret: &str) -> Result<i64> {
+    validate_login(name, secret)?;
+    let user: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, password_hash FROM users WHERE safe_username = ?")
+            .bind(safe_username(name))
             .fetch_optional(pool)
             .await?;
-    let hash = match existing {
-        Some(hash) if bcrypt::verify(&secret, &hash)? => hash,
-        _ => bcrypt::hash(secret, 10)?,
-    };
+    if let Some((id, hash)) = user {
+        if bcrypt::verify(secret, &hash)? {
+            return Ok(id);
+        }
+    }
+    anyhow::bail!("Incorrect local nickname or password")
+}
+
+pub async fn prepare_score_modes(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version >= 1 {
+        tx.commit().await?;
+        return Ok(());
+    }
+
     sqlx::query(
-        "INSERT INTO users (id, username, safe_username, password_hash, priv, created_at)
-         VALUES (2, ?, ?, ?, 1, ?)
-         ON CONFLICT(id) DO UPDATE SET username = excluded.username,
-           safe_username = excluded.safe_username, password_hash = excluded.password_hash",
+        "UPDATE scores SET mode = CASE WHEN mods & 128 != 0 THEN 4 ELSE 8 END
+         WHERE mode = 0 AND mods & (128 | 8192) != 0",
     )
-    .bind(&name)
-    .bind(name.to_lowercase().replace(' ', "_"))
-    .bind(hash)
-    .bind(chrono::Utc::now().timestamp())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    // Each ruleset now has its own best play. Reconsider previously demoted
+    // passes because their previous best may belong to another ruleset.
+    sqlx::query(
+        "WITH ranked AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY userid, map_md5, mode
+                ORDER BY pp DESC, score DESC, id
+            ) AS position FROM scores WHERE mode IN (0, 4, 8) AND status IN (1, 2)
+         )
+         UPDATE scores SET status = CASE WHEN ranked.position = 1 THEN 2 ELSE 1 END
+         FROM ranked WHERE scores.id = ranked.id",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let players: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores WHERE mode IN (4, 8)",
+    ).fetch_all(&mut *tx).await?;
+    for (id, mode) in players {
+        web::store_recomputed_stats(&mut tx, id, mode, true).await?;
+    }
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn prepare_player(
+    config: &Config,
+    pool: &SqlitePool,
+    name: &str,
+    secret: &str,
+    avatar: Option<&str>,
+) -> Result<()> {
+    let id = match check_player(pool, name, secret).await {
+        Ok(id) => id,
+        Err(error) => {
+            // Previous releases could save a Local profile before initializing
+            // its database. Bootstrap only an empty legacy database.
+            let has_users: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
+                .fetch_one(pool)
+                .await?;
+            if has_users {
+                return Err(error);
+            }
+            register_player(pool, name, secret).await?
+        }
+    };
+    prepare_score_modes(pool).await?;
     sqlx::query(
         "INSERT OR IGNORE INTO channels (name, topic) VALUES ('#osu!ST', 'osu!ST · !help')",
     )
@@ -48,7 +153,7 @@ pub async fn prepare(config: &Config, pool: &SqlitePool) -> Result<()> {
 
     let avatars = config.data_dir.join("avatars");
     std::fs::create_dir_all(&avatars)?;
-    let chosen = avatar.as_deref().map(read_avatar).transpose();
+    let chosen = avatar.map(read_avatar).transpose();
     if let Err(error) = &chosen {
         tracing::warn!(%error, "could not read local player avatar");
     }
@@ -56,7 +161,7 @@ pub async fn prepare(config: &Config, pool: &SqlitePool) -> Result<()> {
         if chosen.is_err() {
             break;
         }
-        let dest = avatars.join(format!("2.{extension}"));
+        let dest = avatars.join(format!("{id}.{extension}"));
         if let Ok(Some((selected, bytes))) = &chosen {
             if selected == &extension {
                 std::fs::write(&dest, bytes)?;
@@ -94,6 +199,19 @@ pub async fn prepare(config: &Config, pool: &SqlitePool) -> Result<()> {
         web::recompute_stats_with_policy(pool, id, mode, true).await;
     }
     Ok(())
+}
+
+pub fn index_songs(config: Config, pool: SqlitePool) {
+    tokio::spawn(async move {
+        if config.songs_dir.is_dir() {
+            match crate::beatmaps::import_dir(&pool, &config, &config.songs_dir).await {
+                Ok((imported, skipped)) => {
+                    tracing::info!(imported, skipped, "indexed local beatmaps")
+                }
+                Err(error) => tracing::warn!(%error, "local beatmap import failed"),
+            }
+        }
+    });
 }
 
 fn read_avatar(path: &str) -> Result<(&'static str, Vec<u8>)> {
@@ -337,6 +455,17 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
         .max_connections(1)
         .connect_with(SqliteConnectOptions::new().filename(path).read_only(true))
         .await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&pool)
+        .await?;
+    let pool = if version < 1 {
+        pool.close().await;
+        let pool = crate::db::connect(config).await?;
+        prepare_score_modes(&pool).await?;
+        pool
+    } else {
+        pool
+    };
     let players: Vec<Player> = sqlx::query_as(
         "SELECT u.id, u.username, COALESCE(s.pp, 0.0) AS pp, COALESCE(s.acc, 0.0) AS acc,
            COALESCE(s.plays, 0) AS plays, COALESCE(s.playtime, 0) AS playtime,
@@ -350,11 +479,14 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
     .fetch_all(&pool)
     .await?;
     let top: Vec<TopScore> = sqlx::query_as(
-        "SELECT s.userid, m.artist, m.title, m.version, s.grade, s.pp, s.acc, s.score, s.mods,
-           s.submitted_at
-         FROM scores s JOIN maps m ON m.md5 = s.map_md5
-         WHERE s.status = 2 AND s.mode = ? AND m.status IN (2, 3)
-         ORDER BY s.pp DESC, s.score DESC LIMIT 100",
+        "WITH top AS (
+            SELECT s.userid, m.artist, m.title, m.version, s.grade, s.pp, s.acc, s.score, s.mods,
+                   s.submitted_at, ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY s.pp DESC, s.score DESC, s.id) AS position
+            FROM scores s JOIN maps m ON m.md5 = s.map_md5
+            WHERE s.status = 2 AND s.mode = ? AND m.status IN (2, 3)
+         )
+         SELECT userid, artist, title, version, grade, pp, acc, score, mods, submitted_at
+         FROM top WHERE position <= 100 ORDER BY userid, position",
     )
     .bind(mode)
     .fetch_all(&pool)

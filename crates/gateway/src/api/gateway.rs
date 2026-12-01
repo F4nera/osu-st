@@ -15,6 +15,8 @@ use axum::body::{to_bytes, Body};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Router;
+use tower::ServiceExt;
 
 mod chat;
 mod managed;
@@ -31,6 +33,245 @@ static PROFILES: OnceLock<Vec<crate::config::GatewayProfile>> = OnceLock::new();
 
 pub fn initialize_managed_gateway(count: usize) -> anyhow::Result<()> {
     managed::initialize(count)
+}
+
+pub async fn prepare_initial_profile() -> anyhow::Result<()> {
+    if managed::route().is_some() && profiles().first().is_some_and(|profile| profile.is_local) {
+        managed::local_runtime(0).await?;
+    }
+    Ok(())
+}
+
+pub async fn dispatch(request: Request, remote: Router) -> Response {
+    if let Some((index, switched)) = managed::route() {
+        if profiles()
+            .get(index)
+            .is_some_and(|profile| profile.is_local)
+        {
+            return local_forward(request, index, switched).await;
+        }
+    }
+    remote.oneshot(request).await.unwrap()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LocalScoreProfile(usize);
+
+impl LocalScoreProfile {
+    pub(super) fn score_token(self, password: &str) -> Option<HeaderValue> {
+        managed::local_score_token(self.0, password)
+    }
+
+    pub(super) fn matches_alias(self, name: &str) -> bool {
+        profiles().get(self.0).is_some_and(|profile| {
+            let display = profile::effective(profile, current_user_id(profile));
+            let alias = display.local_nickname.trim();
+            !alias.is_empty() && alias.to_lowercase() == name.trim().to_lowercase()
+        })
+    }
+
+    fn login(self, name: &str, password: &str) -> Option<(String, String)> {
+        let profile = profiles().get(self.0)?;
+        let display = profile::effective(profile, current_user_id(profile));
+        managed::local_web_login(self.0, name, password, &display.local_nickname)
+    }
+}
+
+async fn local_forward(request: Request, index: usize, switched: bool) -> Response {
+    let Some(host) = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+    else {
+        return gateway_error(StatusCode::BAD_REQUEST, "Missing Host header.");
+    };
+    let Some(profile) = profile_for_host(host, Some(index)) else {
+        return gateway_error(StatusCode::NOT_FOUND, "Unknown osu! gateway host.");
+    };
+    let is_bancho = request.method() == Method::POST && request.uri().path() == "/";
+    if is_bancho {
+        return local_bancho(request, profile, index).await;
+    }
+
+    let path = request.uri().path();
+    // Pending requests from the previous profile must never write to this database.
+    let writes_player_data = (request.method() == Method::POST
+        && !matches!(path, "/web/osu-getbeatmapinfo.php" | "/difficulty-rating"))
+        || path == "/web/osu-addfavourite.php";
+    if switched && index != 0 && writes_player_data {
+        return gateway_error(
+            StatusCode::FORBIDDEN,
+            "Start this profile from osu!ST to submit changes.",
+        );
+    }
+    let score_request = request.method() == Method::GET && path == "/web/osu-osz2-getscores.php";
+    let query = request.uri().query().map(str::to_owned);
+    let Ok(runtime) = managed::local_runtime(index).await else {
+        return gateway_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local profile is unavailable.",
+        );
+    };
+    let mut request = request;
+    let score_profile = LocalScoreProfile(index);
+    request.extensions_mut().insert(score_profile);
+    if let Some(query) = &query {
+        let (user_key, hash_key) = if score_request {
+            ("us", "ha")
+        } else {
+            ("u", "h")
+        };
+        let mut values = crate::api::bancho_scores::parse_query(query);
+        if let Some((user, hash)) = values.get(user_key).zip(values.get(hash_key)) {
+            if let Some((user, hash)) = score_profile.login(user, hash) {
+                values.insert(user_key.to_owned(), user);
+                values.insert(hash_key.to_owned(), hash);
+                let mut uri = request.uri().clone().into_parts();
+                let path_and_query = format!(
+                    "{}?{}",
+                    request.uri().path(),
+                    crate::api::bancho_scores::encode_params(&values)
+                );
+                if let Ok(path) = path_and_query.parse() {
+                    uri.path_and_query = Some(path);
+                    if let Ok(uri) = axum::http::Uri::from_parts(uri) {
+                        *request.uri_mut() = uri;
+                    }
+                }
+            }
+        }
+    }
+    let response = runtime.router.clone().oneshot(request).await.unwrap();
+    if score_request && response.status().is_success() {
+        if let Some(query) = query {
+            crate::api::bancho_scores::remember_selected_map(profile_key(profile), &query);
+        }
+        let display = profile::effective(profile, current_user_id(profile));
+        return personalize_scores_response(
+            response,
+            current_user_id(profile),
+            &display.local_nickname,
+        )
+        .await;
+    }
+    response
+}
+
+async fn local_bancho(
+    request: Request,
+    profile: &crate::config::GatewayProfile,
+    index: usize,
+) -> Response {
+    let login = !request.headers().contains_key("osu-token");
+    if !login && !managed::poll_authorized(request.headers()) {
+        return gateway_error(StatusCode::UNAUTHORIZED, "Unknown osu! session.");
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(body) = to_bytes(body, BODY_LIMIT).await else {
+        return gateway_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large.");
+    };
+
+    let mut replies = Vec::new();
+    let forwarded = if login {
+        if let Some(prepared) = managed::take_prepared(&body) {
+            return prepared_response(prepared);
+        }
+        let Some(login_body) = managed::login_body(index, &body) else {
+            return gateway_error(
+                StatusCode::FORBIDDEN,
+                "Open the selected profile through osu!ST.",
+            );
+        };
+        login_body
+    } else {
+        let (mut forwarded, commands) = chat::process_local_messages(&body, profile);
+        for command in commands {
+            replies.extend(match command {
+                chat::Command::Pp(command) => pp_chat_packet(profile_key(profile), command).await,
+                chat::Command::Profile(name) => managed::switch(&name, &parts.headers).await,
+                chat::Command::Local(argument) => profile::local_command(
+                    profile,
+                    current_user_id(profile),
+                    &argument,
+                    &mut forwarded,
+                ),
+                chat::Command::Help => {
+                    let mut help = chat::help_packets();
+                    help.extend(chat::chat_packet(
+                        "!status — показать или изменить статус выбранной сложности в Local.",
+                    ));
+                    help
+                }
+                chat::Command::Join => chat::join_channel(),
+                chat::Command::Mirror(_) => {
+                    chat::chat_packet("!mirror доступна в сетевой комнате.")
+                }
+                chat::Command::Unknown => Vec::new(),
+            });
+            if managed::contains_restart(&replies) {
+                return (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    replies,
+                )
+                    .into_response();
+            }
+        }
+        if forwarded.is_empty() && !replies.is_empty() {
+            return (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                replies,
+            )
+                .into_response();
+        }
+        forwarded
+    };
+
+    let Ok(runtime) = managed::local_runtime(index).await else {
+        return gateway_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local profile is unavailable.",
+        );
+    };
+    let headers = parts.headers.clone();
+    let response = runtime
+        .router
+        .clone()
+        .oneshot(Request::from_parts(parts, Body::from(forwarded)))
+        .await
+        .unwrap();
+    let (mut parts, local_body) = response.into_parts();
+    let Ok(mut packets) = to_bytes(local_body, BODY_LIMIT)
+        .await
+        .map(|body| body.to_vec())
+    else {
+        return gateway_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read the local response.",
+        );
+    };
+    if login && managed::accepted_login(&packets) {
+        if let Some(token) = parts.headers.get("cho-token") {
+            managed::save_login(index, token.clone(), &body, &headers, &profile.domain);
+        }
+        clear_session_identity(profile);
+        enable_local_direct(&mut packets, profile, None);
+    }
+    if !login {
+        if let Some(token) = headers
+            .get("osu-token")
+            .and_then(|token| token.to_str().ok())
+        {
+            if let Some(session) = runtime.state.session_by_token(token).await {
+                crate::replay_import::poll(&runtime.state, &session).await;
+            }
+        }
+    }
+    let user = current_user_id(profile);
+    profile::remember(profile, user, &packets);
+    profile::personalize(&mut packets, &profile::effective(profile, user), user);
+    packets.extend(replies);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(packets))
 }
 
 fn profile_key(profile: &crate::config::GatewayProfile) -> &str {
@@ -511,7 +752,9 @@ fn prepared_response(login: managed::PreparedLogin) -> Response {
     let user = current_user_id(profile);
     profile::remember(profile, user, &bytes);
     profile::personalize(&mut bytes, &profile::effective(profile, user), user);
-    bytes.extend(chat::open_channel());
+    if !profile.is_local {
+        bytes.extend(chat::open_channel());
+    }
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert("cho-token", login.token);
     response.headers_mut().insert(

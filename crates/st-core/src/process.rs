@@ -29,6 +29,36 @@ pub fn is_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+#[cfg(windows)]
+pub fn is_executable(pid: u32, executable: &std::path::Path) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut name = vec![0_u16; 32_768];
+    let mut length = name.len() as u32;
+    let read = unsafe {
+        let read = QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        read
+    };
+    if read == 0 {
+        return false;
+    }
+    let current = String::from_utf16_lossy(&name[..length as usize]);
+    let Ok(expected) = executable.canonicalize() else {
+        return false;
+    };
+    let expected = expected.to_string_lossy();
+    let expected = expected.strip_prefix(r"\\?\").unwrap_or(&expected);
+    current.eq_ignore_ascii_case(expected)
+}
+
 /// Prevents a console window from flashing when a console program is spawned
 /// by the GUI manager.
 #[cfg(windows)]

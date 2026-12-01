@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bancho_protocol::structures::{Action, Country, Mode, Privileges};
 use sqlx::SqlitePool;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::config::Config;
 
@@ -38,7 +39,8 @@ pub struct Session {
     pub country: Country,
     pub utc_offset: i8,
     pub status: Mutex<PlayerStatus>,
-    pub queue: Mutex<VecDeque<u8>>,
+    queue: Mutex<VecDeque<u8>>,
+    queue_ready: Notify,
     pub friends: Mutex<Vec<i32>>,
     pub channels: Mutex<Vec<String>>,
     #[allow(dead_code)]
@@ -74,6 +76,7 @@ impl Session {
                 ..Default::default()
             }),
             queue: Mutex::new(VecDeque::new()),
+            queue_ready: Notify::new(),
             friends: Mutex::new(Vec::new()),
             channels: Mutex::new(Vec::new()),
             silence_end,
@@ -88,15 +91,27 @@ impl Session {
         }
         let mut queue = self.queue.lock().await;
         queue.extend(data.iter().copied());
+        self.queue_ready.notify_one();
+    }
+
+    pub async fn wait_and_drain(&self, timeout: Duration) -> Vec<u8> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let ready = self.queue_ready.notified();
+                let data = self.drain().await;
+                if !data.is_empty() {
+                    return data;
+                }
+                ready.await;
+            }
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn drain(&self) -> Vec<u8> {
         let mut queue = self.queue.lock().await;
         queue.drain(..).collect()
-    }
-
-    pub async fn mode(&self) -> Mode {
-        self.status.lock().await.mode
     }
 
     pub fn bancho_privileges(&self) -> Privileges {
@@ -116,6 +131,7 @@ impl Session {
 }
 
 pub struct AppState {
+    pub replay_import: crate::replay_import::Importer,
     pub config: Arc<Config>,
     pub pool: SqlitePool,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -133,6 +149,7 @@ impl AppState {
             config: Arc::new(config),
             pool,
             sessions: RwLock::new(HashMap::new()),
+            replay_import: Default::default(),
             user_sessions: RwLock::new(HashMap::new()),
             auth_cache: RwLock::new(HashMap::new()),
             local_selected_map: RwLock::new(None),

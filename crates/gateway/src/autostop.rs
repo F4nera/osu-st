@@ -78,6 +78,11 @@ fn watch(game: &str) {
 
 #[cfg(windows)]
 fn process_running(name: &str) -> bool {
+    process_id(name).is_some()
+}
+
+#[cfg(windows)]
+pub(crate) fn process_id(name: &str) -> Option<u32> {
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -107,13 +112,13 @@ fn process_running(name: &str) -> bool {
 
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot as isize == INVALID_HANDLE_VALUE {
-        return false;
+        return None;
     }
 
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
     entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
 
-    let mut found = false;
+    let mut found = None;
     let mut next = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while next {
         let end = entry
@@ -123,7 +128,7 @@ fn process_running(name: &str) -> bool {
             .unwrap_or(entry.exe_file.len());
         if let Ok(entry_name) = String::from_utf16(&entry.exe_file[..end]) {
             if entry_name.eq_ignore_ascii_case(name) {
-                found = true;
+                found = Some(entry.process_id);
                 break;
             }
         }

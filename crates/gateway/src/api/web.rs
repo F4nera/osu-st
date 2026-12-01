@@ -6,9 +6,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
-use sqlx::{QueryBuilder, SqlitePool};
+use sqlx::{QueryBuilder, SqliteConnection, SqlitePool};
 
 use crate::beatmaps;
 use crate::crypto::decrypt_score_data;
@@ -68,9 +68,6 @@ pub async fn proxy_external_assets(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    if state.config.managed_local {
-        return not_found();
-    }
     if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
         return not_found();
     }
@@ -90,6 +87,13 @@ pub async fn proxy_external_assets(
     let Some(subdomain) = hostname.strip_suffix(&format!(".{domain}")) else {
         return not_found();
     };
+    if state.config.managed_local
+        && (!matches!(subdomain, "b" | "assets")
+            || request.uri().query().is_some()
+            || !crate::osu_api::is_configured())
+    {
+        return not_found();
+    }
     let upstream = match subdomain {
         "b" => "b.ppy.sh",
         "assets" => "assets.ppy.sh",
@@ -379,9 +383,6 @@ pub async fn search(
         return unauthorized();
     }
 
-    if state.config.managed_local {
-        return text("0");
-    }
     let status = query.r;
     let mode = query.m;
     let search_query = query.q;
@@ -434,7 +435,7 @@ pub async fn search_set(
         return unauthorized();
     }
 
-    let remote = if state.config.managed_local {
+    let remote = if !crate::osu_api::is_configured() {
         None
     } else if let Some(set_id) = query.s {
         tokio::task::spawn_blocking(move || crate::osu_api::get_set(set_id))
@@ -743,7 +744,19 @@ pub async fn get_scores(
         return text(format!("{}|false", map.status));
     }
 
-    let mode = query.m.clamp(0, 3);
+    let selected_mode = query.m.clamp(0, 3);
+    let mut mode = selected_mode;
+    if state.config.managed_local {
+        mode = crate::local_server::score_mode(selected_mode, query.mods);
+        if mode == selected_mode && query.mods == 0 {
+            if let Some(session) = state.session_by_user(user.id as i32).await {
+                let status = session.status.lock().await;
+                if status.mode as i64 == selected_mode {
+                    mode = crate::local_server::score_mode(selected_mode, status.mods as i64);
+                }
+            }
+        }
+    }
     let leaderboard_type = query.v.clamp(0, 4);
 
     let mut qb = QueryBuilder::new(
@@ -992,35 +1005,49 @@ pub(crate) async fn recompute_stats_with_policy(
     mode: i64,
     local: bool,
 ) -> UserStats {
+    if let Err(error) = async {
+        let mut connection = pool.acquire().await?;
+        store_recomputed_stats(&mut connection, user_id, mode, local).await
+    }
+    .await
+    {
+        tracing::warn!(%error, user_id, mode, "could not recompute player statistics");
+    }
+    fetch_stats(pool, user_id, mode).await
+}
+
+pub(crate) async fn store_recomputed_stats(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    mode: i64,
+    local: bool,
+) -> Result<(), sqlx::Error> {
     let (plays, playtime, acc, max_combo, total_hits): (i64, i64, f64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(play_time), 0), COALESCE(AVG(acc), 0), \
+        "SELECT COUNT(*), COALESCE(SUM(play_time), 0), COALESCE(AVG(acc), 0.0), \
              COALESCE(MAX(max_combo), 0), \
              COALESCE(SUM(n300 + n100 + n50 + ngeki + nkatu + nmiss), 0) \
              FROM scores WHERE userid = ? AND mode = ? AND status IN (1, 2)",
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_one(pool)
-    .await
-    .unwrap_or((0, 0, 0.0, 0, 0));
+    .fetch_one(&mut *conn)
+    .await?;
 
     let mut pp: f64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(pp), 0) FROM scores WHERE userid = ? AND mode = ? AND status = 2",
+        "SELECT COALESCE(MAX(pp), 0.0) FROM scores WHERE userid = ? AND mode = ? AND status = 2",
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0.0);
+    .fetch_one(&mut *conn)
+    .await?;
 
     let mut rscore: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(score), 0) FROM scores WHERE userid = ? AND mode = ? AND status = 2",
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
+    .fetch_one(&mut *conn)
+    .await?;
 
     if local {
         let ranked: Vec<(f64, i64)> = sqlx::query_as(
@@ -1030,9 +1057,8 @@ pub(crate) async fn recompute_stats_with_policy(
         )
         .bind(user_id)
         .bind(mode)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        .fetch_all(&mut *conn)
+        .await?;
         rscore = ranked.iter().map(|(_, score)| score).sum();
         pp = ranked
             .iter()
@@ -1045,9 +1071,8 @@ pub(crate) async fn recompute_stats_with_policy(
         sqlx::query_scalar("SELECT COALESCE(SUM(score), 0) FROM scores WHERE userid = ? AND mode = ? AND status IN (1, 2)")
             .bind(user_id)
             .bind(mode)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0);
+            .fetch_one(&mut *conn)
+            .await?;
 
     let (xh, x, sh, s, a): (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT \
@@ -1060,18 +1085,16 @@ pub(crate) async fn recompute_stats_with_policy(
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_one(pool)
-    .await
-    .unwrap_or((0, 0, 0, 0, 0));
+    .fetch_one(&mut *conn)
+    .await?;
 
     let rank: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM stats WHERE mode = ? AND pp > ?")
         .bind(mode)
         .bind(pp)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(1);
+        .fetch_one(&mut *conn)
+        .await?;
 
-    let _ = sqlx::query(
+    sqlx::query(
         "INSERT INTO stats (userid, mode, tscore, rscore, pp, plays, playtime, acc, max_combo, \
          total_hits, xh_count, x_count, sh_count, s_count, a_count, rank, country_rank) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) \
@@ -1099,18 +1122,18 @@ pub(crate) async fn recompute_stats_with_policy(
     .bind(s)
     .bind(a)
     .bind(rank)
-    .execute(pool)
-    .await;
+    .execute(&mut *conn)
+    .await?;
 
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE stats SET rank = (SELECT COUNT(*) + 1 FROM stats s2 WHERE s2.mode = stats.mode AND s2.pp > stats.pp) \
          WHERE mode = ?",
     )
     .bind(mode)
-    .execute(pool)
-    .await;
+    .execute(&mut *conn)
+    .await?;
 
-    fetch_stats(pool, user_id, mode).await
+    Ok(())
 }
 
 fn chart_entry(name: &str, before: Option<String>, after: String) -> String {
@@ -1128,9 +1151,20 @@ fn chart_value_f64(value: f64) -> String {
     format!("{:.2}", value)
 }
 
-pub async fn submit(
+async fn score_session_user(state: &AppState, token: &HeaderValue) -> Option<User> {
+    let session = state.session_by_token(token.to_str().ok()?).await?;
+    sqlx::query_as("SELECT * FROM users WHERE id = ?")
+        .bind(i64::from(session.user_id))
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(super) async fn submit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    local_profile: Option<Extension<super::gateway::LocalScoreProfile>>,
     mut multipart: Multipart,
 ) -> Response {
     let mut form: HashMap<String, String> = HashMap::new();
@@ -1162,33 +1196,10 @@ pub async fn submit(
     let client_hash_b64 = form.get("s").cloned().unwrap_or_default();
     let exited = form.get("x").map(|v| v.trim() == "1").unwrap_or(false);
 
-    // Resolve the submitting player: prefer the bancho session token, fall
-    // back to the password md5 sent with the submission.
-    let token = headers
-        .get("osu-token")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-
-    let mut user = None;
-    if !token.is_empty() {
-        if let Some(session) = state.session_by_token(&token).await {
-            user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
-                .bind(session.user_id as i64)
-                .fetch_optional(&state.pool)
-                .await
-                .ok()
-                .flatten();
-        }
-    }
-    let Some(user) = (match user {
-        Some(user) => Some(user),
-        None => find_user_by_password(&state, &password_md5).await,
-    }) else {
-        // Empty response: the client will retry once it is online.
-        return empty();
+    let mut user = match headers.get("osu-token") {
+        Some(token) => score_session_user(&state, token).await,
+        None => None,
     };
-
     let (fields, _client_hash) = if !osuver.trim().is_empty() {
         match score_b64
             .as_deref()
@@ -1210,6 +1221,34 @@ pub async fn submit(
         tracing::warn!("score submission with {} fields (need 18)", fields.len());
         return text("error: no");
     }
+    if user.is_none() {
+        if state.config.managed_local {
+            let profile = local_profile.map(|Extension(profile)| profile);
+            let session_token =
+                profile.and_then(|profile| profile.score_token(password_md5.trim()));
+            let displayed_name = &fields[1];
+            let is_alias = profile.is_some_and(|profile| profile.matches_alias(displayed_name));
+            if !is_alias || session_token.is_none() {
+                user = authenticate(&state, displayed_name, &password_md5).await;
+            }
+            if user.is_none() {
+                // Stable can keep an old display nickname after a reconnect.
+                // Match the password to the current local session and use its real account.
+                if let Some(token) = session_token {
+                    user = score_session_user(&state, &token).await;
+                }
+            }
+        } else {
+            user = find_user_by_password(&state, &password_md5).await;
+        }
+    }
+    let Some(user) = user else {
+        // Empty response: the client will retry once it is online.
+        return empty();
+    };
+    if state.config.managed_local && fields[1].trim() != user.username {
+        tracing::info!("restored the authenticated username in the local score");
+    }
     let map_md5 = fields[0].trim().to_string();
     let data = &fields[2..];
 
@@ -1225,7 +1264,12 @@ pub async fn submit(
     let perfect = data[9].trim() == "True";
     let mods = to_i64(&data[11]);
     let passed = data[12].trim() == "True" && !exited;
-    let mode = to_i64(&data[13]).clamp(0, 3);
+    let base_mode = to_i64(&data[13]).clamp(0, 3);
+    let mode = if state.config.managed_local {
+        crate::local_server::score_mode(base_mode, mods)
+    } else {
+        base_mode
+    };
     // `st` is the elapsed play time in milliseconds (the client sends `ft` when
     // the player quit early). bancho.py stores milliseconds and adds
     // `time_elapsed // 1000` to the playtime stat, so store seconds here.
@@ -1256,10 +1300,11 @@ pub async fn submit(
         return text("error: beatmap");
     };
 
-    let acc = accuracy(mode, n300, n100, n50, ngeki, nkatu, nmiss);
+    let acc = accuracy(base_mode, n300, n100, n50, ngeki, nkatu, nmiss);
     let grade = grade_for(acc, mods, passed).to_string();
 
-    let now = chrono::Utc::now().timestamp();
+    let received_at = chrono::Utc::now();
+    let now = received_at.timestamp();
 
     let duplicate: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM scores WHERE userid = ? AND map_md5 = ? AND score = ? AND max_combo = ? \
@@ -1400,7 +1445,7 @@ pub async fn submit(
     };
     let score_id = insert.last_insert_rowid();
 
-    if let Some(data) = replay {
+    if let Some(data) = replay.as_deref() {
         if !data.is_empty() {
             if let Err(err) =
                 sqlx::query("INSERT OR REPLACE INTO replays (score_id, data) VALUES (?, ?)")
@@ -1428,6 +1473,37 @@ pub async fn submit(
     if let Err(err) = transaction.commit().await {
         tracing::warn!("failed to finish score submission: {err}");
         return text("error: no");
+    }
+
+    if state.config.managed_local
+        && state.config.replay_game_dir.is_some()
+        && passed
+        && matches!(mode, 4 | 8)
+    {
+        if let Some(frames) = replay.as_deref() {
+            let client_version = if osuver.trim().is_empty() {
+                &data[15]
+            } else {
+                osuver.trim()
+            };
+            let replay = crate::replay_import::Replay {
+                version: client_version,
+                beatmap: &map.md5,
+                username: &user.username,
+                counts: [n300, n100, n50, ngeki, nkatu, nmiss],
+                score: score_value,
+                combo: max_combo,
+                perfect,
+                mods,
+                ticks: crate::replay_import::timestamp(&data[14], received_at),
+                frames,
+            };
+            if let Err(error) =
+                crate::replay_import::enqueue(&state.config.data_dir, user.id, &replay)
+            {
+                tracing::warn!(%error, "could not queue completed local replay");
+            }
+        }
     }
 
     let current_stats =
@@ -1975,9 +2051,7 @@ pub async fn get_osz(State(state): State<Arc<AppState>>, Path(set_id): Path<Stri
         return not_found();
     };
 
-    let remote_set = if state.config.managed_local {
-        None
-    } else if let Some(set) = crate::osu_api::cached_search_set(set_id) {
+    let remote_set = if let Some(set) = crate::osu_api::cached_search_set(set_id) {
         Some(set)
     } else if crate::osu_api::is_configured() {
         tokio::task::spawn_blocking(move || crate::osu_api::get_set(set_id))

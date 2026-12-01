@@ -12,6 +12,7 @@ mod osu_api_queue;
 mod packets;
 mod pp;
 mod public_beatmaps;
+mod replay_import;
 mod state;
 mod tls;
 
@@ -59,6 +60,16 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::connect(&config).await?;
 
     match args.first().map(String::as_str) {
+        Some("local-register") | Some("local-login") => {
+            let (name, hash): (String, String) = serde_json::from_reader(std::io::stdin().lock())
+                .context("read local player login")?;
+            if args[0] == "local-register" {
+                local_server::register_player(&pool, &name, &hash).await?;
+            } else {
+                local_server::check_player(&pool, &name, &hash).await?;
+            }
+            Ok(())
+        }
         Some("import") => {
             let dir = args
                 .get(1)
@@ -109,21 +120,9 @@ async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
 
     if config.managed_local {
         local_server::prepare(&config, &pool).await?;
-        let import_pool = pool.clone();
-        let import_config = config.clone();
-        tokio::spawn(async move {
-            if import_config.songs_dir.is_dir() {
-                match beatmaps::import_dir(&import_pool, &import_config, &import_config.songs_dir)
-                    .await
-                {
-                    Ok((imported, skipped)) => {
-                        tracing::info!(imported, skipped, "indexed local beatmaps")
-                    }
-                    Err(error) => tracing::warn!(%error, "local beatmap import failed"),
-                }
-            }
-        });
+        local_server::index_songs(config.clone(), pool.clone());
     }
+    api::gateway::prepare_initial_profile().await?;
 
     if !config.gateway_mode && !config.managed_local && config.beatmaps_dir.is_dir() {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maps")

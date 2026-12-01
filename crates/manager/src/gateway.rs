@@ -99,21 +99,58 @@ fn spawn_on_port(
     let target = config.active().context("no selected profile")?;
     let local = target.local.as_ref();
     let mut profiles = config.enabled_profiles();
-    profiles.retain(|profile| profile.local.is_none());
     profiles.sort_by_key(|profile| profile.id != target.id);
+    anyhow::ensure!(
+        profiles
+            .first()
+            .is_some_and(|profile| profile.id == target.id),
+        "the selected profile is disabled"
+    );
     let accounts = profiles
         .iter()
         .map(|profile| {
-            profile.session.as_ref().and_then(|session| {
-                Some((session.username.as_deref()?, session.password.as_deref()?))
-            })
+            let local = profile.local.as_ref().and_then(|local| {
+                let (name, password) = local.credentials()?;
+                let source = local
+                    .status_source
+                    .as_deref()
+                    .and_then(|id| config.profile(id))
+                    .filter(|source| source.local.is_none() && source.server.supports_map_status());
+                if local.status_source.is_some() && source.is_none() {
+                    return None;
+                }
+                let source = source.map_or("", |profile| profile.server.base_domain.as_str());
+                Some(json!({
+                    "name": name,
+                    "password_hash": format!("{:x}", md5::compute(password)),
+                    "avatar": local.avatar,
+                    "status_source": source,
+                }))
+            });
+            let remote_user = profile.session.as_ref().and_then(|session| {
+                session.password.as_ref()?;
+                session.username.as_deref()
+            });
+            json!({ "remote_user": remote_user, "local": local })
         })
         .collect::<Vec<_>>();
+    anyhow::ensure!(
+        local.is_none() || accounts[0]["local"].is_object(),
+        "the local player or beatmap status source is incomplete"
+    );
+    if accounts[0]["local"]["status_source"] == "ppy.sh" {
+        anyhow::ensure!(
+            !config.direct.client_id.trim().is_empty()
+                && !config.direct.client_secret.trim().is_empty(),
+            "configure the osu! API credentials in osu!direct to use Bancho map statuses"
+        );
+    }
     let profiles: Vec<_> = profiles.iter().map(|profile| {
         let display = &profile.display;
         json!({
             "id": profile.id,
             "name": profile.name,
+            "is_local": profile.local.is_some(),
             "domain": GATEWAY_DOMAIN,
             "upstream_domain": profile.server.base_domain,
             "local_nickname": display.nickname,
@@ -130,11 +167,7 @@ fn spawn_on_port(
     let http_guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let http_port = http_guard.local_addr()?.port();
     let ca = cert::paths();
-    let data = if local.is_some() {
-        paths::local_server_dir(&target.id)
-    } else {
-        paths::app_dir().join("gateway-v1")
-    };
+    let data = paths::app_dir().join("gateway-v1");
     prepare_tls(&data, &ca).context("cannot prepare osu-direct-gateway TLS")?;
 
     let mut token = [0u8; 24];
@@ -163,14 +196,22 @@ fn spawn_on_port(
         .env("TLS_DOMAINS", GATEWAY_DOMAIN)
         .env("TLS_PORT", port.to_string())
         .env("TLS_ENABLED", "1")
-        .env("GATEWAY_MODE", if local.is_some() { "0" } else { "1" })
-        .env("OSU_ST_LOCAL", if local.is_some() { "1" } else { "0" })
+        .env("GATEWAY_MODE", "1")
+        .env("OSU_ST_LOCAL", "0")
         .env("GATEWAY_PROFILES", serde_json::to_string(&profiles)?)
         .env("OSU_ST_MANAGED", "1")
         .env("GATEWAY_PROFILE_REVISION", &revision)
         .env("ADMIN_TOKEN", &revision)
         .env("OSU_AUTO_EXIT", if auto_exit { "1" } else { "0" })
         .env("OSU_GAME_EXE", "osu!.exe")
+        .env(
+            "OSU_ST_REPLAY_GAME_DIR",
+            if auto_exit && config.import_local_replays {
+                config.game_dir().unwrap_or_default()
+            } else {
+                PathBuf::new()
+            },
+        )
         .env("OSU_ST_UPDATE_TRACE", crate::update_restart::trace_path())
         .env("OSU_SONGS_DIR", config.songs_dir().unwrap_or_default())
         .env("OSU_API_CLIENT_ID", config.direct.client_id.trim())
@@ -188,42 +229,6 @@ fn spawn_on_port(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let local_input = if let Some(local) = local {
-        let (name, password) = local
-            .credentials()
-            .context("missing local login credentials")?;
-        let source = local
-            .status_source
-            .as_deref()
-            .and_then(|id| config.profile(id))
-            .filter(|profile| profile.local.is_none());
-        anyhow::ensure!(
-            local.status_source.is_none() || source.is_some(),
-            "the beatmap status source profile was removed"
-        );
-        let domain = source
-            .map(|profile| profile.server.base_domain.as_str())
-            .unwrap_or_default();
-        anyhow::ensure!(
-            source.is_none_or(|profile| profile.server.supports_map_status()),
-            "this server does not have a supported beatmap status provider"
-        );
-        command.env("OSU_LOCAL_STATUS_SOURCE", domain);
-        if domain == "ppy.sh" {
-            anyhow::ensure!(
-                !config.direct.client_id.trim().is_empty()
-                    && !config.direct.client_secret.trim().is_empty(),
-                "configure the osu! API credentials in osu!direct to use Bancho map statuses"
-            );
-        } else {
-            command
-                .env_remove("OSU_API_CLIENT_ID")
-                .env_remove("OSU_API_CLIENT_SECRET");
-        }
-        Some((name, password, local.avatar.as_deref()))
-    } else {
-        None
-    };
     process::hide_console(&mut command);
 
     drop(port_guard);
@@ -237,11 +242,7 @@ fn spawn_on_port(
         .take()
         .context("missing gateway input")
         .and_then(|mut input| {
-            if let Some(local_input) = local_input {
-                serde_json::to_writer(&mut input, &local_input)?;
-            } else {
-                serde_json::to_writer(&mut input, &accounts)?;
-            }
+            serde_json::to_writer(&mut input, &accounts)?;
             input.flush()?;
             Ok(())
         });
@@ -282,13 +283,8 @@ fn spawn_on_port(
             .send()
         {
             if let Ok(status) = response.json::<GatewayStatus>() {
-                let expected = if local.is_some() {
-                    "osu-local"
-                } else {
-                    "osu-direct-gateway"
-                };
-                if status.name == expected
-                    && status.gateway_contract == 10
+                if status.name == "osu-direct-gateway"
+                    && status.gateway_contract == 13
                     && status.gateway_profile_revision == revision
                 {
                     return Ok((gateway, rx));

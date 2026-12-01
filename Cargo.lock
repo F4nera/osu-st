@@ -2262,6 +2262,7 @@ dependencies = [
  "egui",
  "getrandom 0.4.3",
  "image",
+ "md5",
  "reqwest",
  "rfd",
  "serde",

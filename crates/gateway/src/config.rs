@@ -28,6 +28,7 @@ where
 pub struct GatewayProfile {
     pub id: String,
     pub name: String,
+    pub is_local: bool,
     /// Local `-devserver` domain used by osu!stable.
     pub domain: String,
     /// Remote host suffix, for example `ppy.sh` or `akatsuki.pw`.
@@ -47,6 +48,7 @@ impl Default for GatewayProfile {
         Self {
             id: String::new(),
             name: "Bancho".into(),
+            is_local: false,
             domain: "osu.local".into(),
             upstream_domain: "ppy.sh".into(),
             local_nickname: String::new(),
@@ -82,6 +84,7 @@ pub struct Config {
     pub gateway_mode: bool,
     pub managed_local: bool,
     pub local_status_source: String,
+    pub replay_game_dir: Option<PathBuf>,
     /// Every local domain accepted by the shared TLS gateway.
     pub tls_domains: Vec<String>,
     /// Per-profile routes to their upstream osu! server.
@@ -139,6 +142,7 @@ impl Config {
                 vec![GatewayProfile {
                     id: String::new(),
                     name: "Bancho".into(),
+                    is_local: false,
                     domain: tls_domain.clone(),
                     upstream_domain: "ppy.sh".into(),
                     local_nickname: String::new(),
@@ -169,6 +173,9 @@ impl Config {
             gateway_mode: env_or("GATEWAY_MODE", "0") == "1",
             managed_local: env_or("OSU_ST_LOCAL", "0") == "1",
             local_status_source: env_or("OSU_LOCAL_STATUS_SOURCE", ""),
+            replay_game_dir: env::var_os("OSU_ST_REPLAY_GAME_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             tls_domains,
             gateway_profiles,
             gateway_profile_revision: env_or("GATEWAY_PROFILE_REVISION", ""),

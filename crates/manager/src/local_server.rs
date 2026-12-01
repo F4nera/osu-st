@@ -55,14 +55,92 @@ struct TopScore {
 }
 
 #[derive(Default)]
+pub struct PlayerForm {
+    pub name: String,
+    pub password: String,
+}
+
+impl PlayerForm {
+    pub fn fields(&mut self, ui: &mut egui::Ui, lang: Lang, id: &str) {
+        egui::Grid::new(id)
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(tr(lang, "Никнейм", "Nickname"));
+                ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(300.0));
+                ui.end_row();
+                ui.label(tr(lang, "Пароль", "Password"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .desired_width(300.0),
+                );
+                ui.end_row();
+            });
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty()
+            && !self.name.contains(['\n', '\r'])
+            && !self.password.is_empty()
+    }
+}
+
+pub fn save_player(
+    profile: &str,
+    name: &str,
+    password: &str,
+    register: bool,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let dir = paths::local_server_dir(profile);
+    let mut cmd = Command::new(crate::gateway::gateway_exe()?);
+    cmd.arg(if register {
+        "local-register"
+    } else {
+        "local-login"
+    })
+    .env("DATA_DIR", &dir)
+    .env("OSU_ST_MANAGED", "0")
+    .env("GATEWAY_MODE", "0")
+    .env_remove("DATABASE_URL")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    process::hide_console(&mut cmd);
+    let secret = format!("{:x}", md5::compute(password));
+    let input = serde_json::to_vec(&(name, secret))?;
+    let mut child = cmd.spawn()?;
+    let send = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Missing player input"))
+        .and_then(|mut pipe| Ok(pipe.write_all(&input)?));
+    if let Err(error) = send {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let output = child.wait_with_output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[derive(Default)]
 pub struct View {
     page: Page,
     mode: usize,
+    standard: usize,
     profile_id: String,
     pending: Option<Receiver<Result<Summary, String>>>,
     last_read: Option<Instant>,
     data: Option<Result<Summary, String>>,
     avatar_path: Option<String>,
+    avatar_player: Option<i64>,
     avatar: Option<egui::TextureHandle>,
 }
 
@@ -75,33 +153,45 @@ impl View {
                 ..Self::default()
             };
         }
-        if self.avatar_path != local.avatar {
+        let player_id = self
+            .data
+            .as_ref()
+            .and_then(|data| data.as_ref().ok())
+            .and_then(|data| {
+                data.players.iter().find(|player| {
+                    player.username.to_lowercase().replace(' ', "_")
+                        == local.nickname.to_lowercase().replace(' ', "_")
+                })
+            })
+            .map(|player| player.id);
+        if self.avatar_path != local.avatar || self.avatar_player != player_id {
             self.avatar_path = local.avatar.clone();
-            self.avatar = self.avatar_path.as_deref().and_then(|file| {
-                let source = std::path::Path::new(file);
-                let fallback = paths::local_server_dir(&profile.id).join("avatars");
-                let image = [
-                    source.to_owned(),
-                    fallback.join("2.png"),
-                    fallback.join("2.jpg"),
-                ]
+            self.avatar_player = player_id;
+            let source = local.avatar.as_deref().map(std::path::PathBuf::from);
+            let dir = paths::local_server_dir(&profile.id).join("avatars");
+            let cached = player_id
+                .filter(|_| source.is_some())
                 .into_iter()
+                .flat_map(|id| [dir.join(format!("{id}.png")), dir.join(format!("{id}.jpg"))]);
+            self.avatar = source
+                .into_iter()
+                .chain(cached)
                 .filter(|path| {
                     std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 10 * 1024 * 1024)
                 })
-                .find_map(|path| image::open(path).ok())?
-                .thumbnail(128, 128)
-                .into_rgba8();
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width() as usize, image.height() as usize],
-                    &image,
-                );
-                Some(ui.ctx().load_texture(
-                    "local-player-avatar",
-                    pixels,
-                    egui::TextureOptions::LINEAR,
-                ))
-            });
+                .find_map(|path| image::open(path).ok())
+                .map(|image| {
+                    let image = image.thumbnail(128, 128).into_rgba8();
+                    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width() as usize, image.height() as usize],
+                        &image,
+                    );
+                    ui.ctx().load_texture(
+                        "local-player-avatar",
+                        pixels,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
         }
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -125,15 +215,18 @@ impl View {
                         .min_size(egui::vec2(40.0, 40.0))
                 };
                 if ui
-                    .add(button)
+                    .add_enabled(player_id.is_some(), button)
                     .on_hover_text(tr(lang, "Профиль игрока", "Player profile"))
                     .clicked()
                 {
-                    self.page = Page::Player(2);
+                    if let Some(id) = player_id {
+                        self.page = Page::Player(id);
+                    }
                 }
             });
         });
         ui.add_space(14.0);
+        let before = (self.mode, self.standard);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.page,
@@ -144,7 +237,6 @@ impl View {
             if matches!(self.page, Page::Player(_)) {
                 ui.colored_label(LAVENDER, tr(lang, "Профиль игрока", "Player profile"));
             }
-            let before = self.mode;
             egui::ComboBox::from_id_salt("local_ruleset")
                 .selected_text(RULESETS[self.mode])
                 .show_ui(ui, |ui| {
@@ -152,12 +244,19 @@ impl View {
                         ui.selectable_value(&mut self.mode, index, *name);
                     }
                 });
-            if before != self.mode {
-                self.pending = None;
-                self.data = None;
-                self.last_read = None;
-            }
         });
+        if self.mode == 0 && self.page != Page::Players {
+            ui.horizontal(|ui| {
+                for (index, label) in ["Vanilla", "Relax", "Autopilot"].into_iter().enumerate() {
+                    ui.selectable_value(&mut self.standard, index, label);
+                }
+            });
+        }
+        if before != (self.mode, self.standard) {
+            self.pending = None;
+            self.data = None;
+            self.last_read = None;
+        }
         ui.separator();
         self.poll(ui.ctx());
         match &self.data {
@@ -172,8 +271,8 @@ impl View {
             Some(Ok(_)) => {
                 ui.label(tr(
                     lang,
-                    "Запусти локальный сервер, чтобы создать игрока.",
-                    "Start the local server to create the player.",
+                    "Создай игрока в настройках Local-профиля.",
+                    "Create a player in the Local profile settings.",
                 ));
             }
             Some(Err(error)) => {
@@ -201,7 +300,11 @@ impl View {
         let refresh = Duration::from_secs(3);
         if self.last_read.is_none_or(|time| time.elapsed() >= refresh) {
             let profile = self.profile_id.clone();
-            let mode = self.mode;
+            let mode = if self.mode == 0 {
+                [0, 4, 8][self.standard]
+            } else {
+                self.mode
+            };
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
             self.last_read = Some(Instant::now());
@@ -226,6 +329,7 @@ fn read_summary(profile: &str, mode: usize) -> anyhow::Result<Summary> {
     cmd.args(["local-summary", &mode.to_string()])
         .current_dir(&dir)
         .env("DATA_DIR", &dir)
+        .env_remove("DATABASE_URL")
         .env("OSU_ST_MANAGED", "0")
         .env("GATEWAY_MODE", "0")
         .stdin(Stdio::null());

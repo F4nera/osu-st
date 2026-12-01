@@ -1415,6 +1415,7 @@ dependencies = [
  "st-core",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

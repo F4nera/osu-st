@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = "0.4"
+md5 = "0.8"
 anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true

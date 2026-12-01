@@ -855,6 +855,20 @@ pub(super) fn route_profile_query(
         .join("&")
 }
 
+pub(super) fn encode_params(params: &HashMap<String, String>) -> String {
+    params
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                osu_api::encode_query(key),
+                osu_api::encode_query(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 fn decode_query(value: &str) -> String {
     let mut bytes = Vec::with_capacity(value.len());
     let mut characters = value.bytes();
