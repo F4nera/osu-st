@@ -79,30 +79,112 @@ pub async fn check_player(pool: &SqlitePool, name: &str, secret: &str) -> Result
     anyhow::bail!("Incorrect local nickname or password")
 }
 
-pub async fn prepare_score_modes(pool: &SqlitePool) -> Result<()> {
+#[derive(sqlx::FromRow)]
+struct StoredScore {
+    id: i64,
+    map_md5: String,
+    mode: i64,
+    mods: i64,
+    max_combo: i64,
+    n300: i64,
+    n100: i64,
+    n50: i64,
+    ngeki: i64,
+    nkatu: i64,
+    nmiss: i64,
+}
+
+pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version >= 1 {
+    if version >= 2 {
         tx.commit().await?;
         return Ok(());
     }
 
-    sqlx::query(
-        "UPDATE scores SET mode = CASE WHEN mods & 128 != 0 THEN 4 ELSE 8 END
-         WHERE mode = 0 AND mods & (128 | 8192) != 0",
+    let has_scores: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scores)")
+        .fetch_one(&mut *tx)
+        .await?;
+    if has_scores {
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%f");
+        let backup = config
+            .data_dir
+            .join(format!("osu-before-stable-pp-{stamp}.db"));
+        // BEGIN IMMEDIATE prevents concurrent writes while this separate
+        // connection copies the committed SQLite snapshot, including WAL data.
+        sqlx::query("VACUUM INTO ?")
+            .bind(backup.to_string_lossy().as_ref())
+            .execute(pool)
+            .await
+            .context("back up local scores before recalculating PP")?;
+    }
+
+    if version < 1 {
+        sqlx::query(
+            "UPDATE scores SET mode = CASE WHEN mods & 128 != 0 THEN 4 ELSE 8 END
+             WHERE mode = 0 AND mods & (128 | 8192) != 0",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let scores: Vec<StoredScore> = sqlx::query_as(
+        "SELECT id, map_md5, mode, mods, max_combo, n300, n100, n50, ngeki, nkatu, nmiss
+         FROM scores WHERE status IN (1, 2) ORDER BY map_md5, id",
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    // Each ruleset now has its own best play. Reconsider previously demoted
-    // passes because their previous best may belong to another ruleset.
+    let mut updated = 0;
+    let mut skipped = 0;
+    for score in scores {
+        let mut path = crate::beatmaps::osu_file_path(config, &score.map_md5);
+        if !path.is_file() {
+            if let Ok(map) = crate::pp::find_installed_map(&config.songs_dir, 0, &score.map_md5) {
+                path = map.path;
+            }
+        }
+        let params = crate::pp::ScoreParams {
+            mode: score.mode,
+            mods: score.mods as u32,
+            max_combo: score.max_combo.max(0) as u32,
+            n300: score.n300.max(0) as u32,
+            n100: score.n100.max(0) as u32,
+            n50: score.n50.max(0) as u32,
+            ngeki: score.ngeki.max(0) as u32,
+            nkatu: score.nkatu.max(0) as u32,
+            nmiss: score.nmiss.max(0) as u32,
+        };
+        let Some(result) = crate::pp::calculate(&path, &params) else {
+            skipped += 1;
+            continue;
+        };
+        let acc = web::accuracy(
+            score.mode % 4,
+            score.n300,
+            score.n100,
+            score.n50,
+            score.ngeki,
+            score.nkatu,
+            score.nmiss,
+        );
+        sqlx::query("UPDATE scores SET pp = ?, acc = ?, grade = ? WHERE id = ?")
+            .bind(result.pp)
+            .bind(acc)
+            .bind(web::grade_for(acc, score.mods, true))
+            .bind(score.id)
+            .execute(&mut *tx)
+            .await?;
+        updated += 1;
+    }
+
     sqlx::query(
         "WITH ranked AS (
             SELECT id, ROW_NUMBER() OVER (
                 PARTITION BY userid, map_md5, mode
                 ORDER BY pp DESC, score DESC, id
-            ) AS position FROM scores WHERE mode IN (0, 4, 8) AND status IN (1, 2)
+            ) AS position FROM scores WHERE status IN (1, 2)
          )
          UPDATE scores SET status = CASE WHEN ranked.position = 1 THEN 2 ELSE 1 END
          FROM ranked WHERE scores.id = ranked.id",
@@ -110,16 +192,30 @@ pub async fn prepare_score_modes(pool: &SqlitePool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
-    let players: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores WHERE mode IN (4, 8)",
-    ).fetch_all(&mut *tx).await?;
+    let players: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores")
+            .fetch_all(&mut *tx)
+            .await?;
     for (id, mode) in players {
         web::store_recomputed_stats(&mut tx, id, mode, true).await?;
     }
-    sqlx::query("PRAGMA user_version = 1")
+    sqlx::query("PRAGMA user_version = 2")
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if has_scores {
+        tracing::info!(
+            updated,
+            skipped,
+            "recalculated local stable score performance"
+        );
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                "kept previous PP for scores whose beatmap could not be calculated"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -144,9 +240,9 @@ pub async fn prepare_player(
             register_player(pool, name, secret).await?
         }
     };
-    prepare_score_modes(pool).await?;
+    prepare_score_modes(config, pool).await?;
     sqlx::query(
-        "INSERT OR IGNORE INTO channels (name, topic) VALUES ('#osu!ST', 'osu!ST · !help')",
+        "INSERT OR IGNORE INTO channels (name, topic) VALUES ('#osu!ST', 'osu!ST В· !help')",
     )
     .execute(pool)
     .await?;
@@ -334,7 +430,7 @@ pub async fn map_status(state: &AppState, md5: &str, argument: Option<&str>) -> 
         Ok(reply) => reply,
         Err(error) => {
             tracing::warn!(%error, "local map status command failed");
-            "Не удалось изменить статус карты.".into()
+            "РќРµ СѓРґР°Р»РѕСЃСЊ РёР·РјРµРЅРёС‚СЊ СЃС‚Р°С‚СѓСЃ РєР°СЂС‚С‹.".into()
         }
     }
 }
@@ -349,7 +445,7 @@ async fn change_map_status(state: &AppState, md5: &str, argument: Option<&str>) 
             .fetch_optional(pool)
             .await?;
     let Some((title, version, mut status, mut manual)) = map else {
-        return Ok("Выбери карту из Songs и дождись её индексации.".into());
+        return Ok("Р’С‹Р±РµСЂРё РєР°СЂС‚Сѓ РёР· Songs Рё РґРѕР¶РґРёСЃСЊ РµС‘ РёРЅРґРµРєСЃР°С†РёРё.".into());
     };
     let auto = argument.is_some_and(|arg| arg.eq_ignore_ascii_case("auto"));
     if let Some(arg) = argument {
@@ -395,7 +491,7 @@ async fn change_map_status(state: &AppState, md5: &str, argument: Option<&str>) 
         ).bind(md5).bind(source).fetch_one(pool).await?;
         if !confirmed {
             return Ok(format!(
-                "{title} [{version}] — {source} пока не подтвердил статус."
+                "{title} [{version}] вЂ” {source} РїРѕРєР° РЅРµ РїРѕРґС‚РІРµСЂРґРёР» СЃС‚Р°С‚СѓСЃ."
             ));
         }
     }
@@ -407,13 +503,13 @@ async fn change_map_status(state: &AppState, md5: &str, argument: Option<&str>) 
         _ => "Pending",
     };
     let origin = if manual {
-        "вручную"
+        "РІСЂСѓС‡РЅСѓСЋ"
     } else if source.is_empty() {
-        "все карты Ranked"
+        "РІСЃРµ РєР°СЂС‚С‹ Ranked"
     } else {
         source
     };
-    Ok(format!("{title} [{version}] — {label} ({origin})"))
+    Ok(format!("{title} [{version}] вЂ” {label} ({origin})"))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -442,8 +538,24 @@ struct TopScore {
     pp: f64,
     acc: f64,
     score: i64,
+    max_combo: i64,
+    map_max_combo: Option<i64>,
+    n300: i64,
+    n100: i64,
+    n50: i64,
+    nmiss: i64,
+    ngeki: i64,
+    nkatu: i64,
     mods: i64,
     submitted_at: i64,
+    #[serde(skip)]
+    position: i64,
+    #[sqlx(skip)]
+    weight: f64,
+}
+
+pub(crate) fn score_weight(index: usize) -> f64 {
+    0.95_f64.powi(index as i32)
 }
 
 pub async fn summary(config: &Config, mode: i64) -> Result<String> {
@@ -458,10 +570,10 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    let pool = if version < 1 {
+    let pool = if version < 2 {
         pool.close().await;
         let pool = crate::db::connect(config).await?;
-        prepare_score_modes(&pool).await?;
+        prepare_score_modes(config, &pool).await?;
         pool
     } else {
         pool
@@ -478,18 +590,24 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
     .bind(mode)
     .fetch_all(&pool)
     .await?;
-    let top: Vec<TopScore> = sqlx::query_as(
+    let mut top: Vec<TopScore> = sqlx::query_as(
         "WITH top AS (
             SELECT s.userid, m.artist, m.title, m.version, s.grade, s.pp, s.acc, s.score, s.mods,
-                   s.submitted_at, ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY s.pp DESC, s.score DESC, s.id) AS position
+                   s.max_combo,
+                   CASE WHEN m.mode = (s.mode % 4) AND m.max_combo >= s.max_combo
+                        THEN NULLIF(m.max_combo, 0) END AS map_max_combo,
+                   s.n300, s.n100, s.n50, s.nmiss, s.ngeki, s.nkatu, s.submitted_at,
+                   ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY s.pp DESC, s.id) AS position
             FROM scores s JOIN maps m ON m.md5 = s.map_md5
             WHERE s.status = 2 AND s.mode = ? AND m.status IN (2, 3)
          )
-         SELECT userid, artist, title, version, grade, pp, acc, score, mods, submitted_at
-         FROM top WHERE position <= 100 ORDER BY userid, position",
+         SELECT * FROM top WHERE position <= 100 ORDER BY userid, position",
     )
     .bind(mode)
     .fetch_all(&pool)
     .await?;
+    for score in &mut top {
+        score.weight = score_weight((score.position - 1) as usize);
+    }
     Ok(serde_json::json!({"players": players, "top": top}).to_string())
 }

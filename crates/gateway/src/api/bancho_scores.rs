@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 
@@ -23,14 +23,14 @@ const SCORE_CACHE_TTL: Duration = Duration::from_secs(60);
 const FRIENDS_CACHE_TTL: Duration = Duration::from_secs(1800);
 const USER_CACHE_TTL: Duration = Duration::from_secs(3600);
 const PLAYER_SCORE_TTL: Duration = Duration::from_secs(180);
-const MISSING_SCORE_TTL: Duration = Duration::from_secs(90);
+const MISSING_SCORE_TTL: Duration = Duration::from_secs(300);
 const MAP_TTL: Duration = Duration::from_secs(300);
 const RANKING_TTL: Duration = Duration::from_secs(600);
 const CACHE_CAPACITY: usize = 4096;
 /// How many players from the country's performance ranking are checked for a
 /// score. The public API only returns the global top 100, which is often too
 /// sparse for smaller countries, so the country's strongest players fill in.
-const COUNTRY_PLAYERS: usize = 40;
+const COUNTRY_PLAYERS: usize = 16;
 
 type ScoreCache = HashMap<String, (Instant, String)>;
 type FriendsCache = HashMap<String, (Instant, Vec<i64>)>;
@@ -48,7 +48,7 @@ static MAPS: OnceLock<Cache<MapKey, ApiBeatmap>> = OnceLock::new();
 static COUNTRY_RANKINGS: OnceLock<Cache<(i64, String), Vec<i64>>> = OnceLock::new();
 static LEADERS: OnceLock<Cache<(i64, i64, usize), Vec<ApiScore>>> = OnceLock::new();
 
-type Flight = watch::Receiver<Option<Arc<Result<String, String>>>>;
+type Flight = watch::Receiver<Option<Arc<Result<(String, bool), String>>>>;
 static FLIGHTS: OnceLock<Mutex<HashMap<String, (Arc<Selection>, Flight)>>> = OnceLock::new();
 static VIEWS: OnceLock<Mutex<HashMap<(String, String), (View, Arc<Selection>)>>> = OnceLock::new();
 
@@ -471,7 +471,7 @@ pub async fn handle(profile: &str, query: &str, selection: Arc<Selection>) -> Op
                 result = "cache_hit",
                 "leaderboard timing"
             );
-            return Some(text(body));
+            return Some(leaderboard_text(body, leaderboard == 4));
         }
         if let Some((_, receiver)) = active
             .get(&key)
@@ -519,7 +519,7 @@ pub async fn handle(profile: &str, query: &str, selection: Arc<Selection>) -> Op
                     if complete && !current.cancelled() {
                         store_score(key.clone(), body.clone());
                     }
-                    body
+                    (body, complete)
                 });
                 sender.send_replace(Some(Arc::new(result)));
                 if active
@@ -545,7 +545,10 @@ pub async fn handle(profile: &str, query: &str, selection: Arc<Selection>) -> Op
         return Some(StatusCode::NO_CONTENT.into_response());
     }
     match result.as_ref() {
-        Ok(body) => Some(text(body.clone())),
+        Ok((body, complete)) => Some(leaderboard_text(
+            body.clone(),
+            !complete || leaderboard == 4,
+        )),
         Err(error) => {
             tracing::warn!(leaderboard, mode, beatmap = requested, %error, "could not build Bancho leaderboard");
             None
@@ -640,11 +643,21 @@ fn build(
         3 => {
             let friends =
                 friends_for(username, password_hash, work).ok_or("friend list is unavailable")?;
-            let mut seen = HashSet::from([user.id]);
-            let ids: Vec<_> = std::iter::once(user.id)
-                .chain(friends.into_iter().filter(|id| seen.insert(*id)))
+            let mut ids = HashSet::from([user.id]);
+            ids.extend(friends);
+            let cache = LEADERS.get_or_init(Mutex::default);
+            let known = cache_get(cache, &(map.id, mode, 100))
+                .or_else(|| cache_get(cache, &(map.id, mode, 50)))
+                .unwrap_or_default();
+            let known: Vec<_> = known
+                .into_iter()
+                .filter(|score| ids.remove(&score.user_id))
                 .collect();
-            parallel_user_scores(map.id, mode, &ids, work)
+            let mut remaining: Vec<_> = ids.into_iter().collect();
+            remaining.sort_unstable_by_key(|&id| (id != user.id, id));
+            let mut rows = parallel_user_scores(map.id, mode, &remaining, work);
+            rows.scores.extend(known);
+            rows
         }
         4 => country_scores(&map, mode, &user, work)?,
         _ => return Err("unsupported leaderboard".into()),
@@ -691,7 +704,9 @@ fn country_scores(
     if user.country_code.trim().is_empty() {
         return Err("player country is unknown".into());
     }
-    let mut scores: Vec<_> = global_scores(map.id, mode, 100, work)?
+    let global = global_scores(map.id, mode, 100, work)?;
+    let global_ids: HashSet<_> = global.iter().map(|score| score.user_id).collect();
+    let mut scores: Vec<_> = global
         .into_iter()
         .filter(|score| score.country_code.eq_ignore_ascii_case(&user.country_code))
         .collect();
@@ -714,7 +729,7 @@ fn country_scores(
             ranking
         }
     };
-    let mut seen: HashSet<_> = scores.iter().map(|score| score.user_id).collect();
+    let mut seen = global_ids;
     let candidates = ranking
         .into_iter()
         .filter(|id| seen.insert(*id))
@@ -816,6 +831,17 @@ fn score_line(score: &ApiScore, rank: i64) -> String {
 
 fn text(body: String) -> Response {
     (StatusCode::OK, body).into_response()
+}
+
+fn leaderboard_text(body: String, partial: bool) -> Response {
+    let mut response = text(body);
+    if partial {
+        response.headers_mut().insert(
+            "x-osu-st-leaderboard-coverage",
+            HeaderValue::from_static("partial"),
+        );
+    }
+    response
 }
 
 pub fn query_value(query: &str, key: &str) -> Option<String> {

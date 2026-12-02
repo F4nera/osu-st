@@ -35,15 +35,17 @@ pub fn spawn(config: &crate::config::Config) {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "osu!.exe".to_string());
 
+    let config = config.clone();
+    let runtime = tokio::runtime::Handle::current();
     if let Err(error) = std::thread::Builder::new()
         .name("osu-watch".into())
-        .spawn(move || watch(&game))
+        .spawn(move || watch(&game, &config, runtime))
     {
         tracing::warn!("could not start the osu! process watcher: {error}");
     }
 }
 
-fn watch(game: &str) {
+fn watch(game: &str, config: &crate::config::Config, runtime: tokio::runtime::Handle) {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
         if game_active(game) {
@@ -70,6 +72,7 @@ fn watch(game: &str) {
         }
         let since = *missing_since.get_or_insert_with(Instant::now);
         if since.elapsed() >= EXIT_GRACE {
+            runtime.block_on(crate::replay_import::flush(config));
             tracing::info!("{game} closed; stopping the gateway");
             std::process::exit(0);
         }
@@ -82,7 +85,7 @@ fn process_running(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn process_id(name: &str) -> Option<u32> {
+fn process_id(name: &str) -> Option<u32> {
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;

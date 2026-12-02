@@ -323,7 +323,7 @@ fn fmt_float(value: f64) -> String {
 
 fn direct_diff_line(map: &crate::osu_api::OnlineBeatmap) -> String {
     format!(
-        "[{}⭐] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
+        "[{}в­ђ] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
         format!("{:.2}", map.stars),
         direct_text_field(&map.version),
         fmt_float(map.cs),
@@ -757,7 +757,12 @@ pub async fn get_scores(
             }
         }
     }
-    let leaderboard_type = query.v.clamp(0, 4);
+    let max_view = if state.config.managed_local && !state.config.local_supporter {
+        1
+    } else {
+        4
+    };
+    let leaderboard_type = query.v.clamp(0, max_view);
 
     let mut qb = QueryBuilder::new(
         "SELECT s.id, s.userid, u.username, s.score, s.pp, s.max_combo, s.n300, s.n100, s.n50, \
@@ -909,7 +914,7 @@ fn to_i64(value: &str) -> i64 {
     value.trim().parse().unwrap_or(0)
 }
 
-fn accuracy(mode: i64, n300: i64, n100: i64, n50: i64, ngeki: i64, nkatu: i64, nmiss: i64) -> f64 {
+pub(crate) fn accuracy(mode: i64, n300: i64, n100: i64, n50: i64, ngeki: i64, nkatu: i64, nmiss: i64) -> f64 {
     let n300 = n300.max(0) as f64;
     let n100 = n100.max(0) as f64;
     let n50 = n50.max(0) as f64;
@@ -927,7 +932,7 @@ fn accuracy(mode: i64, n300: i64, n100: i64, n50: i64, ngeki: i64, nkatu: i64, n
             }
         }
         2 => {
-            let total = n300 + n100 + n50 + nmiss;
+            let total = n300 + n100 + n50 + nkatu + nmiss;
             if total == 0.0 {
                 0.0
             } else {
@@ -955,7 +960,7 @@ fn accuracy(mode: i64, n300: i64, n100: i64, n50: i64, ngeki: i64, nkatu: i64, n
     }
 }
 
-fn grade_for(acc: f64, mods: i64, passed: bool) -> &'static str {
+pub(crate) fn grade_for(acc: f64, mods: i64, passed: bool) -> &'static str {
     if !passed {
         return "F";
     }
@@ -1063,7 +1068,7 @@ pub(crate) async fn store_recomputed_stats(
         pp = ranked
             .iter()
             .enumerate()
-            .map(|(index, (pp, _))| pp * 0.95_f64.powi(index as i32))
+            .map(|(index, (pp, _))| pp * crate::local_server::score_weight(index))
             .sum();
     }
 
@@ -1306,20 +1311,41 @@ pub(super) async fn submit(
     let received_at = chrono::Utc::now();
     let now = received_at.timestamp();
 
-    let duplicate: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM scores WHERE userid = ? AND map_md5 = ? AND score = ? AND max_combo = ? \
-         AND mods = ? AND submitted_at > ? LIMIT 1",
-    )
-    .bind(user.id)
-    .bind(&map.md5)
-    .bind(score_value)
-    .bind(max_combo)
-    .bind(mods)
-    .bind(now - 120)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    // Match a retry by its original result, including the client play timestamp.
+    // The displayed nickname can change during a reconnect, so the authenticated
+    // user ID scopes the key separately.
+    let submission_key = state.config.managed_local.then(|| {
+        format!("{:x}", md5::compute(format!("{map_md5}:{}", data.join(":"))))
+    });
+    let duplicate: Option<i64> = if let Some(key) = &submission_key {
+        match sqlx::query_scalar("SELECT id FROM scores WHERE userid = ? AND submission_key = ?")
+            .bind(user.id)
+            .bind(key)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(duplicate) => duplicate,
+            Err(error) => {
+                tracing::warn!(%error, "could not check local score submission");
+                return empty();
+            }
+        }
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM scores WHERE userid = ? AND map_md5 = ? AND score = ? AND max_combo = ?
+             AND mods = ? AND submitted_at > ? LIMIT 1",
+        )
+        .bind(user.id)
+        .bind(&map.md5)
+        .bind(score_value)
+        .bind(max_combo)
+        .bind(mods)
+        .bind(now - 120)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+    };
     if duplicate.is_some() {
         return text("error: no");
     }
@@ -1334,6 +1360,7 @@ pub(super) async fn submit(
             if let Some(result) = pp::calculate(
                 &path,
                 &ScoreParams {
+                    mode: base_mode,
                     mods: mods as u32,
                     max_combo: max_combo.max(0) as u32,
                     n300: n300.max(0) as u32,
@@ -1409,8 +1436,8 @@ pub(super) async fn submit(
     let insert = sqlx::query(
         "INSERT INTO scores (map_md5, userid, score, pp, acc, max_combo, mods, n300, n100, n50, \
          nmiss, ngeki, nkatu, grade, status, submitted_at, mode, play_time, client_flags, \
-         replay_md5, online_checksum, perfect) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+         replay_md5, online_checksum, perfect, submission_key) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
     )
     .bind(&map.md5)
     .bind(user.id)
@@ -1433,6 +1460,7 @@ pub(super) async fn submit(
     .bind(client_flags)
     .bind(&online_checksum)
     .bind(if perfect { 1 } else { 0 })
+    .bind(&submission_key)
     .execute(&mut *transaction)
     .await;
 
@@ -1470,11 +1498,6 @@ pub(super) async fn submit(
         tracing::warn!("failed to update map play counts: {err}");
         return text("error: no");
     }
-    if let Err(err) = transaction.commit().await {
-        tracing::warn!("failed to finish score submission: {err}");
-        return text("error: no");
-    }
-
     if state.config.managed_local
         && state.config.replay_game_dir.is_some()
         && passed
@@ -1499,18 +1522,44 @@ pub(super) async fn submit(
                 frames,
             };
             if let Err(error) =
-                crate::replay_import::enqueue(&state.config.data_dir, user.id, &replay)
+                crate::replay_import::stage(&mut transaction, score_id, user.id, &replay).await
             {
                 tracing::warn!(%error, "could not queue completed local replay");
+                return empty();
             }
         }
     }
 
-    let current_stats =
-        recompute_stats_with_policy(&state.pool, user.id, mode, state.config.managed_local).await;
+    if state.config.managed_local {
+        if let Err(error) = store_recomputed_stats(&mut transaction, user.id, mode, true).await {
+            tracing::warn!(%error, "could not update local score statistics");
+            return empty();
+        }
+    }
+    if let Err(err) = transaction.commit().await {
+        tracing::warn!("failed to finish score submission: {err}");
+        return text("error: no");
+    }
+
+    let current_stats = if state.config.managed_local {
+        fetch_stats(&state.pool, user.id, mode).await
+    } else {
+        recompute_stats(&state.pool, user.id, mode).await
+    };
 
     if !passed {
         return text("error: no");
+    }
+
+    if state.config.managed_local {
+        super::bancho::publish_completed_score(
+            &state,
+            user.id as i32,
+            &map.md5,
+            mode,
+            &current_stats,
+        )
+        .await;
     }
 
     let map_rank_after = map_rank(&state.pool, &map.md5, mode, pp_value, score_value).await;

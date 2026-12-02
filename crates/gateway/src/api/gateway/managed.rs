@@ -99,32 +99,48 @@ impl Session {
         username: &str,
         password: &str,
         target: Option<&Credentials>,
-        aliases: &[&str],
+        [initial_alias, active_alias, target_alias]: [&str; 3],
     ) -> bool {
-        let accounts = [
-            self.initial_client_login.as_ref(),
-            self.client_login.as_ref(),
-            self.active_web_login.as_ref(),
-            target,
-        ];
-        // Stable may retain the original password while taking the username
-        // from the latest server login. Both must still be known to this session.
-        let known_secret = !password.is_empty()
-            && accounts
-                .iter()
-                .flatten()
-                .any(|account| password == account.1);
-        let known_name = accounts
-            .iter()
-            .flatten()
-            .any(|account| username.eq_ignore_ascii_case(&account.0))
-            || aliases.iter().any(|alias| {
-                !alias.trim().is_empty() && username.eq_ignore_ascii_case(alias.trim())
-            });
-        known_secret && known_name
+        if password.is_empty() {
+            return false;
+        }
+        let matches_name = |account: &Credentials, alias: &str| {
+            let alias = alias.trim();
+            username.eq_ignore_ascii_case(&account.0)
+                || (!alias.is_empty() && username.eq_ignore_ascii_case(alias))
+        };
+        let initial = self
+            .initial_client_login
+            .as_ref()
+            .or(self.client_login.as_ref());
+        let active = self
+            .active_web_login
+            .as_ref()
+            .or(self.client_login.as_ref());
+        let accepted_pair = [
+            (initial, initial_alias),
+            (active, active_alias),
+            (self.client_login.as_ref(), ""),
+            (target, target_alias),
+        ]
+        .into_iter()
+        .any(|(account, alias)| {
+            account.is_some_and(|account| password == account.1 && matches_name(account, alias))
+        });
+
+        // After a successful switch, stable may use the active account's name
+        // with the password still configured at the original desktop launch.
+        accepted_pair
+            || self
+                .active_web_login
+                .as_ref()
+                .zip(initial)
+                .is_some_and(|(active, initial)| {
+                    password == initial.1 && matches_name(active, active_alias)
+                })
     }
 
-    fn acknowledge(&mut self, original: &[u8], aliases: &[&str]) -> Option<PreparedLogin> {
+    fn acknowledge(&mut self, original: &[u8], aliases: [&str; 3]) -> Option<PreparedLogin> {
         if self
             .pending
             .as_ref()
@@ -188,6 +204,7 @@ pub(super) async fn local_runtime(index: usize) -> anyhow::Result<&'static Local
             let mut config = Config::from_env();
             config.gateway_mode = false;
             config.managed_local = true;
+            config.local_supporter = profile.osu_supporter;
             config.local_status_source = account.status_source.clone();
             config.data_dir = st_core::paths::local_server_dir(&profile.id);
             config.beatmaps_dir = config.data_dir.join("beatmaps");
@@ -243,7 +260,7 @@ pub(super) fn leaderboard_login(
             username,
             password,
             None,
-            &[&profile_alias(0), &profile_alias(index)],
+            [&profile_alias(0), &profile_alias(index), ""],
         )
         .then(|| target_login.clone())
 }
@@ -280,7 +297,7 @@ pub(super) fn local_web_login(
             username,
             password,
             Some(&target),
-            &[alias, &profile_alias(0)],
+            [&profile_alias(0), alias, alias],
         )
         .then_some(target)
 }
@@ -357,7 +374,7 @@ pub(super) fn login_body(index: usize, original: &[u8]) -> Option<Vec<u8>> {
         &username,
         &password,
         None,
-        &[&profile_alias(0), &profile_alias(index)],
+        [&profile_alias(0), &profile_alias(index), ""],
     ) {
         return None;
     }
@@ -380,7 +397,7 @@ pub(super) fn take_prepared(original: &[u8]) -> Option<PreparedLogin> {
         &*profile_alias(session.index),
         &*profile_alias(target),
     ];
-    session.acknowledge(original, &aliases)
+    session.acknowledge(original, aliases)
 }
 
 pub(super) fn save_login(
@@ -610,11 +627,11 @@ mod tests {
     fn leaderboard_accepts_the_configured_alias_only_with_matching_credentials() {
         let mut session = Session::new();
         session.client_login = Some(("Player".into(), "hash".into()));
-        let aliases = ["Local Name"];
-        assert!(session.accepts_login("player", "hash", None, &aliases));
-        assert!(session.accepts_login("local name", "hash", None, &aliases));
-        assert!(!session.accepts_login("Local Name", "unrelated", None, &aliases));
-        assert!(!session.accepts_login("Other Player", "hash", None, &aliases));
+        let aliases = ["Local Name", "", ""];
+        assert!(session.accepts_login("player", "hash", None, aliases));
+        assert!(session.accepts_login("local name", "hash", None, aliases));
+        assert!(!session.accepts_login("Local Name", "unrelated", None, aliases));
+        assert!(!session.accepts_login("Other Player", "hash", None, aliases));
     }
 
     #[test]
@@ -660,12 +677,12 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(30),
         });
         assert!(session
-            .acknowledge(b"someone else\nrealistic-hash\nmetadata", &[])
+            .acknowledge(b"someone else\nrealistic-hash\nmetadata", [""; 3])
             .is_none());
         assert_eq!(session.index, 0);
         assert_eq!(session.token.as_ref().unwrap(), "realistic");
         assert!(session
-            .acknowledge(b"realistic-user\nrealistic-hash\nmetadata", &[])
+            .acknowledge(b"realistic-user\nrealistic-hash\nmetadata", [""; 3])
             .is_some());
         assert_eq!(session.index, 1);
         assert_eq!(session.token.as_ref().unwrap(), "akatsuki");
@@ -679,11 +696,11 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(30),
         });
         assert!(session
-            .acknowledge(b"akatsuki-user\nunknown-hash\nmetadata", &[])
+            .acknowledge(b"akatsuki-user\nunknown-hash\nmetadata", [""; 3])
             .is_none());
         assert_eq!(session.index, 1);
         assert!(session
-            .acknowledge(b"akatsuki-user\nrealistic-hash\nmetadata", &[])
+            .acknowledge(b"akatsuki-user\nrealistic-hash\nmetadata", [""; 3])
             .is_some());
         assert_eq!(session.index, 0);
         assert_eq!(session.token.as_ref().unwrap(), "realistic-second");

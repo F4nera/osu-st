@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,7 +43,8 @@ pub async fn prepare_initial_profile() -> anyhow::Result<()> {
 }
 
 pub async fn dispatch(request: Request, remote: Router) -> Response {
-    if let Some((index, switched)) = managed::route() {
+    let route = managed::route();
+    if let Some((index, switched)) = route {
         if profiles()
             .get(index)
             .is_some_and(|profile| profile.is_local)
@@ -51,7 +52,26 @@ pub async fn dispatch(request: Request, remote: Router) -> Response {
             return local_forward(request, index, switched).await;
         }
     }
+    if is_direct_request(&request) {
+        let profile = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+            .and_then(|host| profile_for_host(host, route.map(|(index, _)| index)));
+        if !profile.is_some_and(|profile| profile.osu_supporter) {
+            return forward(request).await;
+        }
+    }
     remote.oneshot(request).await.unwrap()
+}
+
+fn is_direct_request(request: &Request) -> bool {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return false;
+    }
+    let path = request.uri().path();
+    matches!(path, "/web/osu-search.php" | "/web/osu-search-set.php")
+        || path.strip_prefix("/d/").is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +111,9 @@ async fn local_forward(request: Request, index: usize, switched: bool) -> Respon
     let is_bancho = request.method() == Method::POST && request.uri().path() == "/";
     if is_bancho {
         return local_bancho(request, profile, index).await;
+    }
+    if !profile.osu_supporter && is_direct_request(&request) {
+        return StatusCode::NOT_FOUND.into_response();
     }
 
     let path = request.uri().path();
@@ -254,17 +277,7 @@ async fn local_bancho(
             managed::save_login(index, token.clone(), &body, &headers, &profile.domain);
         }
         clear_session_identity(profile);
-        enable_local_direct(&mut packets, profile, None);
-    }
-    if !login {
-        if let Some(token) = headers
-            .get("osu-token")
-            .and_then(|token| token.to_str().ok())
-        {
-            if let Some(session) = runtime.state.session_by_token(token).await {
-                crate::replay_import::poll(&runtime.state, &session).await;
-            }
-        }
+        apply_login_profile(&mut packets, profile, None);
     }
     let user = current_user_id(profile);
     profile::remember(profile, user, &packets);
@@ -748,7 +761,7 @@ fn prepared_response(login: managed::PreparedLogin) -> Response {
     let profile = &profiles()[login.index];
     clear_session_identity(profile);
     let mut bytes = chat::rewrite_server_messages(&login.bytes, profile);
-    enable_local_direct(&mut bytes, profile, Some(&login.username));
+    apply_login_profile(&mut bytes, profile, Some(&login.username));
     let user = current_user_id(profile);
     profile::remember(profile, user, &bytes);
     profile::personalize(&mut bytes, &profile::effective(profile, user), user);
@@ -765,6 +778,34 @@ fn prepared_response(login: managed::PreparedLogin) -> Response {
 }
 
 /// Forward a request to the matching official osu! host.
+fn stream_upstream(mut reader: impl Read + Send + 'static) -> Body {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        let mut sent = 0;
+        while !sender.is_closed() {
+            let frame = match reader.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(count) if count <= UPSTREAM_BODY_LIMIT - sent => {
+                    sent += count;
+                    Ok(Bytes::copy_from_slice(&buffer[..count]))
+                }
+                Ok(_) => Err(std::io::Error::other(
+                    "upstream stream exceeded the size limit",
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => Err(std::io::Error::from(error.kind())),
+            };
+            let failed = frame.is_err();
+            if sender.blocking_send(frame).is_err() || failed {
+                break;
+            }
+        }
+    });
+    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver))
+}
+
 pub async fn forward(request: Request) -> Response {
     let Some(host) = request
         .headers()
@@ -876,11 +917,7 @@ pub async fn forward(request: Request) -> Response {
     // Bancho hides the friends/country/selected-mods tabs from accounts without
     // a supporter tag. Fill those tabs from the public osu! API instead; the
     // global tab and every failure fall through to the real Bancho response.
-    if service == "web"
-        && upstream_host == "osu.ppy.sh"
-        && method == Method::GET
-        && request_path == "/web/osu-osz2-getscores.php"
-    {
+    if profile.osu_supporter && scores_request && upstream_host == "osu.ppy.sh" {
         let key = profile_key(&profile);
         let selection = crate::api::bancho_scores::observe_view(key, &routed_query);
         if let Some(response) =
@@ -1024,7 +1061,7 @@ pub async fn forward(request: Request) -> Response {
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
                 );
-                return Ok::<_, String>((StatusCode::OK, headers, reply.clone()));
+                return Ok::<_, String>((StatusCode::OK, headers, Body::from(reply.clone())));
             }
         }
         let plain_response = service == "bancho" || friends_request || pp_reply.is_some();
@@ -1053,17 +1090,11 @@ pub async fn forward(request: Request) -> Response {
         let response = match upstream {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) if scores_request => {
-                return Err(format!(
-                    "leaderboard upstream transport failed: {:?}",
-                    error.kind()
-                ));
-            }
-            Err(error) => {
+            Err(ureq::Error::Transport(error)) => {
                 if mirror_submission.is_some() {
                     tracing::warn!(target: "osu_st_mirror", "mirror submission transport failure");
                 }
-                return Err(format!("upstream request failed: {error}"));
+                return Err(format!("upstream transport failed: {:?}", error.kind()));
             }
         };
 
@@ -1099,12 +1130,33 @@ pub async fn forward(request: Request) -> Response {
             }
         }
 
+        if method == Method::HEAD || status == StatusCode::NOT_MODIFIED {
+            if let Some(length) = response.header("Content-Length").and_then(|value| HeaderValue::from_str(value).ok()) {
+                response_headers.insert(header::CONTENT_LENGTH, length);
+            }
+            return Ok((status, response_headers, Body::empty()));
+        }
+        if status == StatusCode::NO_CONTENT {
+            return Ok((status, response_headers, Body::empty()));
+        }
+        if service != "bancho" && !friends_request && !scores_request && pp_reply.is_none() {
+            if let Some(length) = original_length {
+                if length > UPSTREAM_BODY_LIMIT as u64 {
+                    return Err("upstream response exceeded the 256 MiB limit".to_string());
+                }
+                if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+                    response_headers.insert(header::CONTENT_LENGTH, value);
+                }
+            }
+            return Ok((status, response_headers, stream_upstream(response.into_reader())));
+        }
+
         let mut bytes = Vec::new();
         response
             .into_reader()
             .take((UPSTREAM_BODY_LIMIT as u64) + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| format!("failed to read upstream response: {error}"))?;
+            .map_err(|error| format!("failed to read upstream response: {:?}", error.kind()))?;
         if bytes.len() > UPSTREAM_BODY_LIMIT {
             return Err("upstream response exceeded the 256 MiB limit".to_string());
         }
@@ -1144,11 +1196,13 @@ pub async fn forward(request: Request) -> Response {
             bytes.extend_from_slice(&reply);
         }
 
-        if login_response && enable_local_direct(&mut bytes, &profile, login_username.as_deref()) {
-            tracing::info!("added local supporter privilege to official Bancho login response");
+        if login_response && apply_login_profile(&mut bytes, &profile, login_username.as_deref()) {
+            tracing::info!(profile = %profile.name, "added local supporter privilege");
         }
-        let user = current_user_id(&profile);
-        profile::personalize(&mut bytes, &profile::effective(&profile, user), user);
+        if service == "bancho" {
+            let user = current_user_id(&profile);
+            profile::personalize(&mut bytes, &profile::effective(&profile, user), user);
+        }
 
         if friends_request && status == StatusCode::OK {
             if let Ok(body) = std::str::from_utf8(&bytes) {
@@ -1170,12 +1224,12 @@ pub async fn forward(request: Request) -> Response {
             }
         }
 
-        Ok::<_, String>((status, response_headers, bytes))
+        Ok::<_, String>((status, response_headers, Body::from(bytes)))
     })
     .await;
 
     match result {
-        Ok(Ok((status, headers, bytes))) => {
+        Ok(Ok((status, headers, body))) => {
             if profile_restart {
                 managed::trace(format_args!(
                     "sent reconnect packet in HTTP {}",
@@ -1191,7 +1245,7 @@ pub async fn forward(request: Request) -> Response {
                         .await;
                 }
             }
-            let mut response = Response::new(Body::from(bytes));
+            let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = headers;
             response
@@ -1202,7 +1256,7 @@ pub async fn forward(request: Request) -> Response {
                     "could not deliver reconnect packet: original server request failed"
                 ));
             }
-            tracing::warn!(%upstream_host, %error, "osu! gateway upstream error");
+            tracing::warn!(%upstream_host, path = %request_path, %error, "osu! gateway upstream error");
             gateway_error(
                 StatusCode::BAD_GATEWAY,
                 "Could not reach official osu! servers.",
@@ -1244,8 +1298,8 @@ async fn personalize_scores_response(
     Response::from_parts(parts, Body::from(bytes))
 }
 
-/// Add the local Direct privilege without altering malformed or compressed data.
-fn enable_local_direct(
+/// Capture the authenticated identity and apply the profile's client-side privileges.
+fn apply_login_profile(
     response: &mut [u8],
     profile: &crate::config::GatewayProfile,
     login_username: Option<&str>,
@@ -1292,7 +1346,7 @@ fn enable_local_direct(
                 }
             }
         }
-        if packet.id == 71 && packet.payload.len() == 4 {
+        if profile.osu_supporter && packet.id == 71 && packet.payload.len() == 4 {
             privilege_offsets.push(packet.payload_offset);
         }
     }
@@ -1329,4 +1383,44 @@ fn enable_local_direct(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supporter_setting_keeps_upstream_privileges_and_login_identity() {
+        let mut profile = crate::config::GatewayProfile {
+            id: "supporter-setting-test".into(),
+            osu_supporter: false,
+            ..Default::default()
+        };
+        let mut login = Vec::new();
+        wire::append_packet(&mut login, 5, 0, &123_i32.to_le_bytes());
+        wire::append_packet(&mut login, 71, 0, &1_u32.to_le_bytes());
+
+        assert!(!apply_login_profile(&mut login, &profile, Some("player")));
+        assert_eq!(current_user_id(&profile), Some(123));
+        assert_eq!(wire::packets(&login).nth(1).unwrap().unwrap().payload, &1_u32.to_le_bytes());
+
+        profile.osu_supporter = true;
+        assert!(apply_login_profile(&mut login, &profile, Some("player")));
+        profile.osu_supporter = false;
+        assert!(!apply_login_profile(&mut login, &profile, Some("player")));
+        assert_eq!(wire::packets(&login).nth(1).unwrap().unwrap().payload, &5_u32.to_le_bytes());
+        clear_session_identity(&profile);
+    }
+
+    #[test]
+    fn direct_routes_are_distinct_from_normal_game_requests() {
+        for uri in ["/web/osu-search.php?q=test", "/web/osu-search-set.php", "/d/123n"] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            assert!(is_direct_request(&request));
+        }
+        for uri in ["/web/osu-osz2-getscores.php", "/web/maps/map.osu", "/d/", "/d/123/extra"] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            assert!(!is_direct_request(&request));
+        }
+    }
 }

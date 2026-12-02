@@ -1,7 +1,9 @@
+use akatsuki_pp::model::mode::GameMode;
 use akatsuki_pp::{Beatmap, Difficulty, GameMods, Performance};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreParams {
+    pub mode: i64,
     pub mods: u32,
     pub max_combo: u32,
     pub n300: u32,
@@ -20,15 +22,20 @@ pub struct PerformanceResult {
 }
 
 pub fn calculate(map_path: &std::path::Path, params: &ScoreParams) -> Option<PerformanceResult> {
-    let map = Beatmap::from_path(map_path).ok()?;
+    let mode = match params.mode {
+        0 | 4 | 8 => GameMode::Osu,
+        1 => GameMode::Taiko,
+        2 => GameMode::Catch,
+        3 => GameMode::Mania,
+        _ => return None,
+    };
+    let mods = GameMods::from(params.mods);
+    let map = Beatmap::from_path(map_path).ok()?.convert(mode, &mods).ok()?;
 
-    let difficulty = Difficulty::new()
-        .mods(GameMods::from(params.mods))
-        .calculate(&map);
-
-    // relax/autopilot are handled by akatsuki-pp through the mods themselves.
-    let attrs = Performance::new(difficulty)
-        .mods(GameMods::from(params.mods))
+    // Legacy score submissions carry stable hit counts, without lazer slider judgements.
+    let attrs = Performance::new(&map)
+        .lazer(false)
+        .mods(mods)
         .combo(params.max_combo)
         .n300(params.n300)
         .n100(params.n100)
@@ -50,6 +57,7 @@ pub fn stars(map_path: &std::path::Path, mods: u32) -> Option<f64> {
     let map = Beatmap::from_path(map_path).ok()?;
     Some(
         Difficulty::new()
+            .lazer(false)
             .mods(GameMods::from(mods))
             .calculate(&map)
             .stars(),
@@ -64,8 +72,8 @@ pub fn full_combo(
     accuracy: f64,
 ) -> Option<PerformanceResult> {
     let map = Beatmap::from_path(map_path).ok()?;
-    let difficulty = Difficulty::new().mods(GameMods::from(mods)).calculate(&map);
-    let attrs = Performance::new(difficulty)
+    let attrs = Performance::new(&map)
+        .lazer(false)
         .mods(GameMods::from(mods))
         .accuracy(accuracy.clamp(1.0, 100.0))
         .calculate();

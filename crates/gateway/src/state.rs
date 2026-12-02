@@ -131,7 +131,6 @@ impl Session {
 }
 
 pub struct AppState {
-    pub replay_import: crate::replay_import::Importer,
     pub config: Arc<Config>,
     pub pool: SqlitePool,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -149,7 +148,6 @@ impl AppState {
             config: Arc::new(config),
             pool,
             sessions: RwLock::new(HashMap::new()),
-            replay_import: Default::default(),
             user_sessions: RwLock::new(HashMap::new()),
             auth_cache: RwLock::new(HashMap::new()),
             local_selected_map: RwLock::new(None),

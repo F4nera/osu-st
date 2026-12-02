@@ -29,6 +29,7 @@ pub struct GatewayProfile {
     pub id: String,
     pub name: String,
     pub is_local: bool,
+    pub osu_supporter: bool,
     /// Local `-devserver` domain used by osu!stable.
     pub domain: String,
     /// Remote host suffix, for example `ppy.sh` or `akatsuki.pw`.
@@ -49,6 +50,7 @@ impl Default for GatewayProfile {
             id: String::new(),
             name: "Bancho".into(),
             is_local: false,
+            osu_supporter: true,
             domain: "osu.local".into(),
             upstream_domain: "ppy.sh".into(),
             local_nickname: String::new(),
@@ -83,6 +85,7 @@ pub struct Config {
     /// Forward ordinary Bancho/web traffic to osu! while serving Direct locally.
     pub gateway_mode: bool,
     pub managed_local: bool,
+    pub local_supporter: bool,
     pub local_status_source: String,
     pub replay_game_dir: Option<PathBuf>,
     /// Every local domain accepted by the shared TLS gateway.
@@ -140,16 +143,8 @@ impl Config {
             .filter(|profiles: &Vec<GatewayProfile>| !profiles.is_empty())
             .unwrap_or_else(|| {
                 vec![GatewayProfile {
-                    id: String::new(),
-                    name: "Bancho".into(),
-                    is_local: false,
                     domain: tls_domain.clone(),
-                    upstream_domain: "ppy.sh".into(),
-                    local_nickname: String::new(),
-                    local_pp: String::new(),
-                    local_accuracy: String::new(),
-                    local_rank: String::new(),
-                    local_avatar: PathBuf::new(),
+                    ..GatewayProfile::default()
                 }]
             });
 
@@ -172,6 +167,7 @@ impl Config {
             tls_domain,
             gateway_mode: env_or("GATEWAY_MODE", "0") == "1",
             managed_local: env_or("OSU_ST_LOCAL", "0") == "1",
+            local_supporter: true,
             local_status_source: env_or("OSU_LOCAL_STATUS_SOURCE", ""),
             replay_game_dir: env::var_os("OSU_ST_REPLAY_GAME_DIR")
                 .filter(|value| !value.is_empty())

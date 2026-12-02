@@ -1,6 +1,6 @@
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use st_core::i18n::{tr, Lang};
 use st_core::profile::Profile;
 use st_core::{paths, process};
 
-use crate::theme::{GREEN, LAVENDER, RED, SUBTEXT0, SURFACE0};
+use crate::theme::{BASE, BLUE, GREEN, LAVENDER, PEACH, RED, SUBTEXT0, SURFACE0, SURFACE1, TEXT};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -50,8 +50,22 @@ struct TopScore {
     pp: f64,
     acc: f64,
     score: i64,
+    max_combo: Option<i64>,
+    map_max_combo: Option<i64>,
+    n300: Option<i64>,
+    #[serde(default)]
+    n100: i64,
+    #[serde(default)]
+    n50: i64,
+    #[serde(default)]
+    nmiss: i64,
+    #[serde(default)]
+    ngeki: i64,
+    #[serde(default)]
+    nkatu: i64,
     mods: i64,
     submitted_at: i64,
+    weight: Option<f64>,
 }
 
 #[derive(Default)]
@@ -130,14 +144,21 @@ pub fn save_player(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SummaryRevision {
+    mode: usize,
+    files: [Option<(SystemTime, u64)>; 2],
+}
+
 #[derive(Default)]
 pub struct View {
     page: Page,
     mode: usize,
     standard: usize,
     profile_id: String,
-    pending: Option<Receiver<Result<Summary, String>>>,
-    last_read: Option<Instant>,
+    pending: Option<(SummaryRevision, Receiver<Result<Summary, String>>)>,
+    revision: Option<SummaryRevision>,
+    last_probe: Option<Instant>,
     data: Option<Result<Summary, String>>,
     avatar_path: Option<String>,
     avatar_player: Option<i64>,
@@ -253,9 +274,9 @@ impl View {
             });
         }
         if before != (self.mode, self.standard) {
-            self.pending = None;
             self.data = None;
-            self.last_read = None;
+            self.revision = None;
+            self.last_probe = None;
         }
         ui.separator();
         self.poll(ui.ctx());
@@ -266,7 +287,7 @@ impl View {
                         self.page = Page::Player(id);
                     }
                 }
-                Page::Player(id) => player(ui, lang, data, id),
+                Page::Player(id) => player(ui, lang, data, id, self.mode),
             },
             Some(Ok(_)) => {
                 ui.label(tr(
@@ -285,36 +306,57 @@ impl View {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = &self.pending {
+        let mode = if self.mode == 0 {
+            [0, 4, 8][self.standard]
+        } else {
+            self.mode
+        };
+        if let Some((requested, pending)) = &self.pending {
             match pending.try_recv() {
                 Ok(data) => {
-                    self.data = Some(data);
+                    if requested.mode == mode {
+                        if data.is_err() {
+                            self.revision = None;
+                        }
+                        self.data = Some(data);
+                    }
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
+                    self.revision = None;
                 }
                 Err(TryRecvError::Empty) => return,
             }
         }
-        let refresh = Duration::from_secs(3);
-        if self.last_read.is_none_or(|time| time.elapsed() >= refresh) {
-            let profile = self.profile_id.clone();
-            let mode = if self.mode == 0 {
-                [0, 4, 8][self.standard]
-            } else {
-                self.mode
-            };
-            let (tx, rx) = mpsc::channel();
-            self.pending = Some(rx);
-            self.last_read = Some(Instant::now());
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(read_summary(&profile, mode).map_err(|e| e.to_string()));
-                ctx.request_repaint();
-            });
+
+        let interval = Duration::from_secs(2);
+        ctx.request_repaint_after(interval);
+        if self
+            .last_probe
+            .is_some_and(|time| time.elapsed() < interval)
+        {
+            return;
         }
-        ctx.request_repaint_after(refresh);
+        self.last_probe = Some(Instant::now());
+        let dir = paths::local_server_dir(&self.profile_id);
+        let files = ["osu.db", "osu.db-wal"].map(|file| {
+            let metadata = std::fs::metadata(dir.join(file)).ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        });
+        let revision = SummaryRevision { mode, files };
+        if self.revision == Some(revision) {
+            return;
+        }
+        self.revision = Some(revision);
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some((revision, rx));
+        let ctx = ctx.clone();
+        let profile = self.profile_id.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_summary(&profile, mode).map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
     }
 }
 
@@ -383,7 +425,7 @@ fn players(ui: &mut egui::Ui, lang: Lang, data: &Summary, leaderboard: bool) -> 
     selected
 }
 
-fn player(ui: &mut egui::Ui, lang: Lang, data: &Summary, id: i64) {
+fn player(ui: &mut egui::Ui, lang: Lang, data: &Summary, id: i64, ruleset: usize) {
     let Some((index, player)) = data
         .players
         .iter()
@@ -442,21 +484,184 @@ fn player(ui: &mut egui::Ui, lang: Lang, data: &Summary, id: i64) {
         ));
     }
     for score in data.top.iter().filter(|score| score.userid == id) {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(LAVENDER, &score.grade);
-            ui.strong(format!(
-                "{} – {} [{}]",
-                score.artist, score.title, score.version
-            ));
-            if score.mods != 0 {
-                ui.colored_label(SUBTEXT0, mods_label(score.mods));
-            }
-            ui.colored_label(GREEN, format!("{:.2} PP", score.pp));
-            ui.label(format!("{:.2}% · {}", score.acc, score.score));
-            ui.label(egui::RichText::new(date(score.submitted_at)).color(SUBTEXT0));
-        });
-        ui.separator();
+        score_row(ui, lang, score, ruleset);
     }
+}
+
+fn score_row(ui: &mut egui::Ui, lang: Lang, score: &TopScore, ruleset: usize) {
+    let (grade, grade_color) = match score.grade.as_str() {
+        "X" => ("SS", PEACH),
+        "XH" => ("SS", TEXT),
+        "SH" => ("S", TEXT),
+        "S" => ("S", BLUE),
+        "A" => ("A", GREEN),
+        "B" => ("B", LAVENDER),
+        other => (other, RED),
+    };
+    let mods = mod_labels(score.mods);
+    let details = score_details(score, ruleset);
+
+    egui::Frame::new()
+        .fill(SURFACE0)
+        .stroke(egui::Stroke::new(1.0, SURFACE1))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            let stack_mods = !mods.is_empty() && width < 550.0;
+            let height = if stack_mods { 85.0 } else { 61.0 };
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let top = row.top();
+            let left = row.left();
+            let pill =
+                egui::Rect::from_min_size(egui::pos2(left, top + 18.0), egui::vec2(36.0, 25.0));
+            ui.painter().rect_filled(pill, 12, grade_color);
+            ui.painter().text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                grade,
+                egui::FontId::proportional(14.0),
+                BASE,
+            );
+
+            let pp_rect = egui::Rect::from_min_size(
+                egui::pos2(row.right() - 132.0, top),
+                egui::vec2(132.0, 61.0),
+            );
+            ui.painter().rect_filled(pp_rect, 7, BASE);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(pp_rect.shrink2(egui::vec2(8.0, 5.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Max)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        egui::RichText::new(format!("{:.2} pp", score.pp))
+                            .strong()
+                            .size(16.0)
+                            .color(RED),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}%", score.acc))
+                            .strong()
+                            .size(12.0)
+                            .color(PEACH),
+                    );
+                    if let Some(weight) = score.weight {
+                        let weighted_pp =
+                            format!("{:.2} pp · {:.0}%", score.pp * weight, weight * 100.0);
+                        ui.small(weighted_pp).on_hover_text(tr(
+                            lang,
+                            "PP с учётом веса скора",
+                            "Weighted PP",
+                        ));
+                    }
+                },
+            );
+
+            let details_left = left + 46.0;
+            let details_end = pp_rect.left() - 8.0;
+            let mod_width = if mods.is_empty() || stack_mods {
+                0.0
+            } else {
+                136.0
+            };
+            let text_rect = egui::Rect::from_min_max(
+                egui::pos2(details_left, top + 3.0),
+                egui::pos2(details_end - mod_width, top + 61.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let map = format!("{} · {}", score.title, score.artist);
+                ui.add(egui::Label::new(egui::RichText::new(map).strong()).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(details).small()).truncate());
+                let mut meta = egui::text::LayoutJob::default();
+                for (text, color) in [
+                    (score.version.as_str(), LAVENDER),
+                    ("  ·  ", SUBTEXT0),
+                    (&date(score.submitted_at), SUBTEXT0),
+                ] {
+                    meta.append(
+                        text,
+                        0.0,
+                        egui::TextFormat::simple(egui::FontId::proportional(11.5), color),
+                    );
+                }
+                ui.add(egui::Label::new(meta).truncate());
+            });
+
+            if !mods.is_empty() {
+                let mod_rect = if stack_mods {
+                    egui::Rect::from_min_max(
+                        egui::pos2(details_left, top + 63.0),
+                        row.right_bottom(),
+                    )
+                } else {
+                    let y = if mods.len() > 4 { 8.0 } else { 21.0 };
+                    egui::Rect::from_min_max(
+                        egui::pos2(text_rect.right() + 8.0, top + y),
+                        egui::pos2(details_end, top + 61.0),
+                    )
+                };
+                ui.scope_builder(egui::UiBuilder::new().max_rect(mod_rect), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for label in &mods {
+                            let color = match label.as_str() {
+                                "DT" | "NC" | "HR" | "FL" => RED,
+                                "RX" | "AP" | "HT" => LAVENDER,
+                                "EZ" | "NF" => GREEN,
+                                _ => BLUE,
+                            };
+                            egui::Frame::new()
+                                .fill(color)
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(5, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(label).size(11.0).strong().color(BASE),
+                                    );
+                                });
+                        }
+                    });
+                });
+            }
+        });
+}
+
+fn score_details(score: &TopScore, ruleset: usize) -> String {
+    let digits = score.score.to_string();
+    let mut details = String::new();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index != 0 && (digits.len() - index) % 3 == 0 {
+            details.push(' ');
+        }
+        details.push(char::from(digit));
+    }
+    if let Some(combo) = score.max_combo {
+        details.push_str(&format!("  ·  {combo}x"));
+        if let Some(max) = score.map_max_combo {
+            details.push_str(&format!(" / {max}x"));
+        }
+    }
+    if let Some(n300) = score.n300 {
+        let hits = match ruleset {
+            1 => vec![n300, score.n100, score.nmiss],
+            2 => vec![n300, score.n100, score.n50, score.nkatu, score.nmiss],
+            3 => vec![
+                score.ngeki,
+                n300,
+                score.nkatu,
+                score.n100,
+                score.n50,
+                score.nmiss,
+            ],
+            _ => vec![n300, score.n100, score.n50, score.nmiss],
+        };
+        let hits: Vec<_> = hits.iter().map(i64::to_string).collect();
+        details.push_str(&format!("  ·  [{}]", hits.join(" / ")));
+    }
+    details
 }
 
 fn date(timestamp: i64) -> String {
@@ -472,8 +677,8 @@ fn date(timestamp: i64) -> String {
         )
 }
 
-fn mods_label(mods: i64) -> String {
-    let mut label = String::from("+");
+fn mod_labels(mods: i64) -> Vec<String> {
+    let mut labels = Vec::new();
     for (bit, code) in [
         (0, "NF"),
         (1, "EZ"),
@@ -504,11 +709,11 @@ fn mods_label(mods: i64) -> String {
             && !(bit == 6 && mods & (1 << 9) != 0)
             && !(bit == 5 && mods & (1 << 14) != 0)
         {
-            label.push_str(code);
+            labels.push(code.to_owned());
         }
     }
-    if label.len() == 1 {
-        label.push_str(&mods.to_string());
+    if labels.is_empty() && mods != 0 {
+        labels.push(format!("+{mods}"));
     }
-    label
+    labels
 }

@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::connect(&config).await?;
 
     match args.first().map(String::as_str) {
+        Some("local-recalculate") => local_server::prepare_score_modes(&config, &pool).await,
         Some("local-register") | Some("local-login") => {
             let (name, hash): (String, String) = serde_json::from_reader(std::io::stdin().lock())
                 .context("read local player login")?;
@@ -114,15 +115,15 @@ fn print_usage() {
 }
 
 async fn serve(config: Config, pool: sqlx::SqlitePool) -> anyhow::Result<()> {
-    // Only set by "Подключиться и открыть osu!": the gateway stops itself as
-    // soon as that game process exits. Manual starts stay up until stopped.
-    autostop::spawn(&config);
-
     if config.managed_local {
         local_server::prepare(&config, &pool).await?;
         local_server::index_songs(config.clone(), pool.clone());
     }
     api::gateway::prepare_initial_profile().await?;
+    if config.auto_exit {
+        replay_import::flush(&config).await;
+    }
+    autostop::spawn(&config);
 
     if !config.gateway_mode && !config.managed_local && config.beatmaps_dir.is_dir() {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maps")

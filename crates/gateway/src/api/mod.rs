@@ -22,23 +22,6 @@ async fn access_log(request: Request, next: Next) -> Response {
     let is_bancho_poll = method == axum::http::Method::POST
         && path == "/"
         && request.headers().contains_key("osu-token");
-    let query = request.uri().query().map(|value| {
-        value
-            .split('&')
-            .map(|pair| {
-                let (key, _) = pair.split_once('=').unwrap_or((pair, ""));
-                if matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "h" | "ha" | "p" | "password" | "ch" | "challenge" | "token"
-                ) {
-                    format!("{key}=[redacted]")
-                } else {
-                    pair.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("&")
-    });
     let started = Instant::now();
 
     let response = next.run(request).await;
@@ -47,8 +30,6 @@ async fn access_log(request: Request, next: Next) -> Response {
 
     if status.is_success() && (is_bancho_poll || path == "/admin/status") {
         tracing::debug!("{method} {path} -> {status} ({elapsed} ms)");
-    } else if let Some(query) = query {
-        tracing::info!("{method} {path}?{query} -> {status} ({elapsed} ms)");
     } else {
         tracing::info!("{method} {path} -> {status} ({elapsed} ms)");
     }

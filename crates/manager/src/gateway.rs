@@ -142,7 +142,7 @@ fn spawn_on_port(
         anyhow::ensure!(
             !config.direct.client_id.trim().is_empty()
                 && !config.direct.client_secret.trim().is_empty(),
-            "configure the osu! API credentials in osu!direct to use Bancho map statuses"
+            "configure the osu! API credentials in osu!supporter to use Bancho map statuses"
         );
     }
     let profiles: Vec<_> = profiles.iter().map(|profile| {
@@ -151,6 +151,7 @@ fn spawn_on_port(
             "id": profile.id,
             "name": profile.name,
             "is_local": profile.local.is_some(),
+            "osu_supporter": profile.osu_supporter,
             "domain": GATEWAY_DOMAIN,
             "upstream_domain": profile.server.base_domain,
             "local_nickname": display.nickname,
@@ -284,7 +285,7 @@ fn spawn_on_port(
         {
             if let Ok(status) = response.json::<GatewayStatus>() {
                 if status.name == "osu-direct-gateway"
-                    && status.gateway_contract == 13
+                    && status.gateway_contract == 15
                     && status.gateway_profile_revision == revision
                 {
                     return Ok((gateway, rx));

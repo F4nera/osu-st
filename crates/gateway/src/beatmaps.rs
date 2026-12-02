@@ -121,7 +121,7 @@ pub fn parse_osu(text: &str, bytes: &[u8]) -> ParsedBeatmap {
 
     let (max_combo, diff) = match PpBeatmap::from_bytes(bytes) {
         Ok(map) => {
-            let attrs = Difficulty::new().calculate(&map);
+            let attrs = Difficulty::new().lazer(false).calculate(&map);
             (attrs.max_combo() as i64, attrs.stars())
         }
         Err(_) => (0, 0.0),

@@ -22,12 +22,12 @@ use crate::update_restart::{self, Relaunch, UpdateEvent, UpdateWatch};
 
 /// Where the user creates the OAuth application used by osu!direct.
 const OAUTH_APP_URL: &str = "https://osu.ppy.sh/home/account/edit";
-const DISPLAY_VERSION: &str = "2.0.0";
+const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Servers,
-    Direct,
+    Supporter,
     General,
     LocalServer,
 }
@@ -908,7 +908,7 @@ impl App {
                 {
                     self.nav_item(ui, Tab::LocalServer, NavIcon::Dot, "Local Server");
                 }
-                self.nav_item(ui, Tab::Direct, NavIcon::Note, "osu!direct");
+                self.nav_item(ui, Tab::Supporter, NavIcon::Note, "osu!supporter");
                 self.nav_item(
                     ui,
                     Tab::General,
@@ -991,7 +991,7 @@ impl App {
                     ui.set_max_width(max_width);
                     match self.tab {
                         Tab::Servers => self.ui_servers(ui),
-                        Tab::Direct => self.ui_direct(ui),
+                        Tab::Supporter => self.ui_supporter(ui),
                         Tab::General => self.ui_general(ui),
                         Tab::LocalServer => {
                             if let Some(profile) = self
@@ -1010,6 +1010,8 @@ impl App {
     }
 
     fn ui_servers(&mut self, ui: &mut egui::Ui) {
+        struct ProfileDrag(usize);
+
         let lang = self.lang;
         page_header(
             ui,
@@ -1029,6 +1031,7 @@ impl App {
 
         let mut changed = false;
         let mut select = None;
+        let mut reorder = None;
         let mut add = false;
         let mut add_local = false;
         let mut delete = false;
@@ -1046,11 +1049,54 @@ impl App {
                     .selected_text(selected_name)
                     .width(250.0)
                     .show_ui(ui, |ui| {
-                        for other in &self.config.profiles {
+                        let pointer = ui.input(|input| input.pointer.interact_pos());
+                        for (row, other) in self.config.profiles.iter().enumerate() {
                             let is_selected =
                                 self.config.active_profile.as_deref() == Some(other.id.as_str());
-                            if ui.selectable_label(is_selected, &other.name).clicked() {
+                            let response = ui
+                                .push_id(&other.id, |ui| {
+                                    ui.add(
+                                        egui::Button::selectable(
+                                            is_selected,
+                                            other.name.as_str(),
+                                        )
+                                        .min_size(egui::vec2(
+                                            ui.available_width(),
+                                            ui.spacing().interact_size.y,
+                                        ))
+                                        .sense(egui::Sense::click_and_drag()),
+                                    )
+                                })
+                                .inner;
+                            response.dnd_set_drag_payload(ProfileDrag(row));
+                            if response.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            if response.clicked() {
                                 select = Some(other.id.clone());
+                            }
+                            if let Some(from) = response.dnd_hover_payload::<ProfileDrag>() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                let after =
+                                    pointer.is_some_and(|pos| pos.y >= response.rect.center().y);
+                                let insertion = row + usize::from(after);
+                                let to = insertion - usize::from(from.0 < insertion);
+                                if to == from.0 {
+                                    continue;
+                                }
+                                let y = if after {
+                                    response.rect.bottom()
+                                } else {
+                                    response.rect.top()
+                                };
+                                ui.painter().hline(
+                                    response.rect.x_range(),
+                                    y,
+                                    egui::Stroke::new(2.0, LAVENDER),
+                                );
+                                if response.dnd_release_payload::<ProfileDrag>().is_some() {
+                                    reorder = Some((from.0, to));
+                                }
                             }
                         }
                     });
@@ -1188,8 +1234,8 @@ impl App {
                 {
                     ui.small(tr(
                         lang,
-                        "Для статусов Bancho нужны OAuth-данные в разделе osu!direct.",
-                        "Bancho status lookups need the OAuth credentials in osu!direct.",
+                        "Для статусов Bancho нужны OAuth-данные в разделе osu!supporter.",
+                        "Bancho status lookups need the OAuth credentials in osu!supporter.",
                     ));
                 }
                 return;
@@ -1361,6 +1407,11 @@ impl App {
             }
         }
 
+        if let Some((from, to)) = reorder {
+            let profile = self.config.profiles.remove(from);
+            self.config.profiles.insert(to, profile);
+            self.dirty = true;
+        }
         if let Some(id) = select {
             if self.config.active_profile.as_deref() != Some(id.as_str()) {
                 self.update_restart_rx = None;
@@ -1840,21 +1891,75 @@ impl App {
         }
     }
 
-    fn ui_direct(&mut self, ui: &mut egui::Ui) {
+    fn ui_supporter(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         page_header(
             ui,
-            "osu!direct",
+            "osu!supporter",
             tr(
                 lang,
-                "Поиск и загрузка карт прямо в osu! через официальный API",
-                "Search and download beatmaps inside osu! through the official API",
+                "osu!direct и дополнительные таблицы рекордов по профилям",
+                "osu!direct and extra leaderboard views by profile",
             ),
         );
 
         let mut changed = false;
         let mut check = false;
         let mut open_oauth = false;
+
+        card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr(lang, "Профили", "Profiles"))
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            let selected_names = self
+                .config
+                .profiles
+                .iter()
+                .filter(|profile| profile.osu_supporter)
+                .map(|profile| profile.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let selected_text = if selected_names.is_empty() {
+                tr(lang, "Выбрать профили", "Select profiles")
+            } else {
+                &selected_names
+            };
+            let combo = egui::ComboBox::from_id_salt("supporter_profiles")
+                .selected_text(selected_text)
+                .width(320.0)
+                .truncate()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    for profile in &mut self.config.profiles {
+                        ui.push_id(&profile.id, |ui| {
+                            let row = egui::Button::selectable(
+                                profile.osu_supporter,
+                                profile.name.as_str(),
+                            )
+                            .min_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y))
+                            .truncate();
+                            if ui.add(row).clicked() {
+                                profile.osu_supporter = !profile.osu_supporter;
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+            if !selected_names.is_empty() {
+                combo.response.on_hover_text(selected_names);
+            }
+            ui.add_space(6.0);
+            ui.small(tr(
+                lang,
+                "Настройки применятся при следующем запуске шлюза.",
+                "Settings take effect the next time the gateway starts.",
+            ));
+        });
+
+        ui.add_space(12.0);
 
         card(ui, |ui| {
             ui.label(
@@ -2156,8 +2261,8 @@ impl App {
                 tr(lang, "Сохранять Relax и Autopilot в локальные рекорды osu!", "Save Relax and Autopilot to local osu! scores"),
             ).on_hover_text(tr(
                 lang,
-                "Для профиля Local. Шлюз импортирует завершённые прохождения с реплеем, когда игра свободна.",
-                "For Local profiles. Completed plays with a replay are imported when the game is idle.",
+                "Для профиля Local. После выхода из игры шлюз добавляет завершённые прохождения с реплеем в локальные рекорды. Они появятся при следующем запуске.",
+                "For Local profiles. Completed plays with a replay are added after the game closes and appear the next time it starts.",
             )).changed();
         });
 

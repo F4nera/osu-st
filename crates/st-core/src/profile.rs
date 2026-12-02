@@ -298,6 +298,8 @@ pub struct Profile {
     pub server: RemoteServer,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub osu_supporter: bool,
     #[serde(default)]
     pub display: DisplayOverride,
     #[serde(default)]
@@ -319,6 +321,7 @@ impl Profile {
             domain: domain.into(),
             server,
             enabled: true,
+            osu_supporter: false,
             display: DisplayOverride::default(),
             session: None,
             local: None,

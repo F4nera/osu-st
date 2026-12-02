@@ -17,7 +17,7 @@ use bancho_protocol::messages::server::{
 };
 use bancho_protocol::messages::{Message, MessageType};
 use bancho_protocol::serde::{BinaryDeserialize, BinaryReader};
-use bancho_protocol::structures::{Country, IrcMessage, Mode};
+use bancho_protocol::structures::{Action, Country, IrcMessage, Mode};
 use sqlx::SqlitePool;
 
 use crate::models::{User, UserStats};
@@ -105,6 +105,33 @@ async fn session_stats(state: &AppState, session: &Session) -> UserStats {
 async fn panel(state: &AppState, session: &Session) -> Vec<u8> {
     let stats = session_stats(state, session).await;
     packets::user_panel(session, &stats).await
+}
+
+pub(super) async fn publish_completed_score(
+    state: &AppState,
+    user_id: i32,
+    map_md5: &str,
+    mode: i64,
+    stats: &UserStats,
+) {
+    let Some(session) = state.session_by_user(user_id).await else {
+        return;
+    };
+    {
+        let mut status = session.status.lock().await;
+        if crate::local_server::score_mode(status.mode as i64, status.mods as i64) != mode {
+            return;
+        }
+        // An older HTTP submission must not reset the status of the next play.
+        if status.action == Action::Submitting
+            && (status.map_md5.is_empty() || status.map_md5.eq_ignore_ascii_case(map_md5))
+        {
+            status.action = Action::Ranking;
+            status.info_text.clear();
+        }
+    }
+    let packet = packets::stats(&session, stats).await;
+    session.enqueue(&packet).await;
 }
 
 /// osu!stable reads the `cho-token` header unconditionally, even when the
@@ -207,7 +234,10 @@ pub(crate) async fn login(state: Arc<AppState>, body: Bytes) -> Response {
         .await
         .ok();
 
-    let privs = session.bancho_privileges();
+    let mut privs = session.bancho_privileges();
+    if state.config.managed_local && !state.config.local_supporter {
+        privs.remove(bancho_protocol::structures::Privileges::Supporter);
+    }
     let mut response_data = Message::serialize(ProtocolVersion { version: 19 });
     response_data.extend(Message::serialize(LoginResult {
         user_id: session.user_id,
