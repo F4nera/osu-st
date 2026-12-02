@@ -21,16 +21,23 @@ pub struct PerformanceResult {
     pub stars: f64,
 }
 
+fn game_mode(mode: i64) -> Option<GameMode> {
+    match mode {
+        0 | 4 | 8 => Some(GameMode::Osu),
+        1 => Some(GameMode::Taiko),
+        2 => Some(GameMode::Catch),
+        3 => Some(GameMode::Mania),
+        _ => None,
+    }
+}
+
 pub fn calculate(map_path: &std::path::Path, params: &ScoreParams) -> Option<PerformanceResult> {
-    let mode = match params.mode {
-        0 | 4 | 8 => GameMode::Osu,
-        1 => GameMode::Taiko,
-        2 => GameMode::Catch,
-        3 => GameMode::Mania,
-        _ => return None,
-    };
+    let mode = game_mode(params.mode)?;
     let mods = GameMods::from(params.mods);
-    let map = Beatmap::from_path(map_path).ok()?.convert(mode, &mods).ok()?;
+    let map = Beatmap::from_path(map_path)
+        .ok()?
+        .convert(mode, &mods)
+        .ok()?;
 
     // Legacy score submissions carry stable hit counts, without lazer slider judgements.
     let attrs = Performance::new(&map)
@@ -64,24 +71,41 @@ pub fn stars(map_path: &std::path::Path, mods: u32) -> Option<f64> {
     )
 }
 
-/// Estimates performance for a full combo at a requested accuracy. This is
-/// used by the local `!pp` command and never changes submitted scores.
+/// Calculates difficulty once for all full-combo accuracy estimates.
 pub fn full_combo(
     map_path: &std::path::Path,
+    mode: Option<i64>,
     mods: u32,
-    accuracy: f64,
-) -> Option<PerformanceResult> {
+    accuracies: &[f64],
+) -> Option<Vec<PerformanceResult>> {
     let map = Beatmap::from_path(map_path).ok()?;
-    let attrs = Performance::new(&map)
+    let mods = GameMods::from(mods);
+    let map = if let Some(mode) = mode {
+        map.convert(game_mode(mode)?, &mods).ok()?
+    } else {
+        map
+    };
+    let difficulty = Difficulty::new()
         .lazer(false)
-        .mods(GameMods::from(mods))
-        .accuracy(accuracy.clamp(1.0, 100.0))
-        .calculate();
-    let pp = attrs.pp();
-    Some(PerformanceResult {
-        pp: if pp.is_finite() { pp.max(0.0) } else { 0.0 },
-        stars: attrs.stars(),
-    })
+        .mods(mods.clone())
+        .calculate(&map);
+    Some(
+        accuracies
+            .iter()
+            .map(|accuracy| {
+                let attrs = Performance::new(difficulty.clone())
+                    .lazer(false)
+                    .mods(mods.clone())
+                    .accuracy(accuracy.clamp(1.0, 100.0))
+                    .calculate();
+                let pp = attrs.pp();
+                PerformanceResult {
+                    pp: if pp.is_finite() { pp.max(0.0) } else { 0.0 },
+                    stars: attrs.stars(),
+                }
+            })
+            .collect(),
+    )
 }
 
 pub struct InstalledMap {
@@ -104,6 +128,11 @@ pub fn find_installed_map(
         return Err("Не найдена папка Songs. Проверь её путь в настройках приложения.".into());
     }
 
+    if let Some(map) = crate::song_index::lookup(songs_dir, &checksum)
+        .and_then(|path| read_matching_map(&path, &checksum))
+    {
+        return Ok(map);
+    }
     let folders = std::fs::read_dir(songs_dir)
         .map_err(|error| format!("Не удалось прочитать папку Songs: {error}"))?;
     let id = set_id.to_string();
@@ -113,16 +142,18 @@ pub fn find_installed_map(
         let name = folder.file_name();
         let name = name.to_string_lossy();
         if set_id > 0 && (name == id || name.starts_with(&prefix)) {
-            if let Some(path) = find_by_checksum(&folder.path(), &checksum) {
-                return Ok(path);
+            if let Some(map) = find_by_checksum(&folder.path(), &checksum) {
+                crate::song_index::remember(songs_dir, &map.path, &checksum);
+                return Ok(map);
             }
         } else {
             other_dirs.push(folder.path());
         }
     }
     for folder in std::iter::once(songs_dir.to_path_buf()).chain(other_dirs) {
-        if let Some(path) = find_by_checksum(&folder, &checksum) {
-            return Ok(path);
+        if let Some(map) = find_by_checksum(&folder, &checksum) {
+            crate::song_index::remember(songs_dir, &map.path, &checksum);
+            return Ok(map);
         }
     }
 
@@ -138,25 +169,28 @@ fn find_by_checksum(folder: &std::path::Path, checksum: &str) -> Option<Installe
         {
             continue;
         }
-        let Ok(metadata) = file.metadata() else {
-            continue;
-        };
-        if metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&map_path) else {
-            continue;
-        };
-        if format!("{:x}", md5::compute(&bytes)) == checksum {
-            let text = String::from_utf8_lossy(&bytes);
-            let beatmap_id = crate::beatmaps::field(&text, "BeatmapID")
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|id| *id > 0);
-            return Some(InstalledMap {
-                path: map_path,
-                beatmap_id,
-            });
+        if let Some(map) = read_matching_map(&map_path, checksum) {
+            return Some(map);
         }
     }
     None
+}
+
+fn read_matching_map(path: &std::path::Path, checksum: &str) -> Option<InstalledMap> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if format!("{:x}", md5::compute(&bytes)) != checksum {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let beatmap_id = crate::beatmaps::field(&text, "BeatmapID")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    Some(InstalledMap {
+        path: path.to_owned(),
+        beatmap_id,
+    })
 }

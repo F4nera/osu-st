@@ -205,10 +205,34 @@ fn prepare_with_password_encoder(
     let config_key = fs::canonicalize(&path)?;
     let shared_endpoint = endpoint.as_deref() == Some(GATEWAY_DOMAIN);
     let local_owner = if shared_endpoint {
-        config
+        let recorded = config
             .gateway_login_owners
             .get(&config_key)
-            .and_then(|id| config.profile(id))
+            .and_then(|id| config.profile(id));
+        // The shared endpoint identifies the gateway, not an account. A
+        // complete saved login can identify the profile even if the cached
+        // owner refers to an earlier launch.
+        let mut matched = config.profiles.iter().filter(|profile| {
+            profile.local.is_none()
+                && profile.session.as_ref().is_some_and(|saved| {
+                    current
+                        .username
+                        .as_deref()
+                        .zip(saved.username.as_deref())
+                        .is_some_and(|(current, saved)| current.eq_ignore_ascii_case(saved))
+                        && current
+                            .password
+                            .as_deref()
+                            .zip(saved.password.as_deref())
+                            .is_some_and(|(current, saved)| {
+                                crate::secrets::same_stable_password(current, saved)
+                            })
+                })
+        });
+        match (matched.next(), matched.next()) {
+            (Some(owner), None) => Some(owner),
+            _ => recorded,
+        }
     } else {
         config.profiles.iter().find(|profile| {
             profile.local.is_none()
@@ -252,13 +276,16 @@ fn prepare_with_password_encoder(
 
     let mut saved = config.profile(&target.id).unwrap_or(target).session.clone();
     if let Some(owner_id) = &owner_id {
-        let snapshot = if current.password.is_none() && updater_reset(game_dir, &path) {
-            config
-                .profile_mut(owner_id)
-                .and_then(|owner| owner.session.clone())
-        } else {
-            current_snapshot
-        };
+        let saved_owner = config
+            .profile(owner_id)
+            .and_then(|owner| owner.session.as_ref());
+        let previous_complete = saved_owner.filter(|saved| saved.password.is_some());
+        let snapshot =
+            if current.password.is_none() && (shared_endpoint || updater_reset(game_dir, &path)) {
+                previous_complete.cloned().or(current_snapshot)
+            } else {
+                current_snapshot
+            };
         if *owner_id == target.id {
             saved = snapshot.clone();
         }
@@ -340,7 +367,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     write_atomic_bytes(path, text.as_bytes())
 }
 
-fn write_atomic_bytes(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_atomic_bytes(path: &Path, contents: &[u8]) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -615,6 +642,81 @@ mod tests {
         assert_eq!(bancho_cfg.username.as_deref(), Some("Bancho Player"));
         assert_eq!(bancho_cfg.password.as_deref(), Some("original-token"));
         assert!(config.profile(&local.id).unwrap().session.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reordering_profiles_keeps_same_name_logins_separate() {
+        use crate::profile::RemoteServer;
+
+        let root =
+            std::env::temp_dir().join(format!("osu-st-reordered-session-{}", std::process::id()));
+        let fixture = root.join("game");
+        let backups = root.join("backups");
+        fs::create_dir_all(&fixture).unwrap();
+        let path = fixture.join("osu!.cfg");
+        let mut config = AppConfig::default();
+        let a = config.profiles[0].id.clone();
+        let b = config.add_profile("Akatsuki", RemoteServer::akatsuki());
+        for (id, password) in [(&a, "bancho-token"), (&b, "akatsuki-token")] {
+            config.profile_mut(id).unwrap().session = Some(SessionSnapshot {
+                username: Some("same-name".into()),
+                password: Some(password.into()),
+                saved_at: None,
+            });
+        }
+        config.activate_profile(&a);
+        assert!(config.move_profile(&b, &a, false));
+        assert_eq!(config.profiles[0].id, b);
+        assert_eq!(config.active().unwrap().id, a);
+
+        fs::write(
+            &path,
+            replace("", "same-name", "akatsuki-token", GATEWAY_DOMAIN),
+        )
+        .unwrap();
+        config
+            .gateway_login_owners
+            .insert(fs::canonicalize(&path).unwrap(), a.clone());
+        let target = config.profile(&a).unwrap().clone();
+        prepare(&mut config, &fixture, &target, &backups)
+            .unwrap()
+            .unwrap()
+            .apply(&backups)
+            .unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(&path).unwrap())
+                .password
+                .as_deref(),
+            Some("bancho-token")
+        );
+
+        // The updater can leave a blank password with no marker remaining.
+        fs::write(&path, replace("", "same-name", "", GATEWAY_DOMAIN)).unwrap();
+        assert!(config.move_profile(&a, &b, false));
+        let target = config.profile(&b).unwrap().clone();
+        prepare(&mut config, &fixture, &target, &backups)
+            .unwrap()
+            .unwrap()
+            .apply(&backups)
+            .unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(&path).unwrap())
+                .password
+                .as_deref(),
+            Some("akatsuki-token")
+        );
+        assert_eq!(
+            config
+                .profile(&a)
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .password
+                .as_deref(),
+            Some("bancho-token")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

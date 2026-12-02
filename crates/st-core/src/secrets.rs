@@ -118,6 +118,28 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 const STABLE_PASSWORD_ENTROPY: &[u8] = b"cu24180ncjeiu0ci1nwui";
 
+pub(crate) fn same_stable_password(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let decode = |value: &str| {
+            let bytes = STANDARD.decode(value).ok()?;
+            unprotect_windows(&bytes, Some(STABLE_PASSWORD_ENTROPY)).ok()
+        };
+        decode(left)
+            .zip(decode(right))
+            .is_some_and(|(left, right)| left == right)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Stable's password field stores a base64 DPAPI blob. The description marks
 /// the contents as an existing login hash so the client sends it as-is.
 #[cfg(windows)]

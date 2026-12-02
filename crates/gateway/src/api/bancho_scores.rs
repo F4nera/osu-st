@@ -166,6 +166,7 @@ pub struct SelectedMap {
     /// The checksum identifies the selected difficulty within that set.
     pub checksum: String,
     pub mods: u32,
+    pub mode: Option<i64>,
 }
 
 static LAST_LEADERBOARD_MAP: OnceLock<Mutex<HashMap<String, SelectedMap>>> = OnceLock::new();
@@ -192,6 +193,10 @@ pub fn remember_selected_map(domain: &str, query: &str) {
             .get("mods")
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
+        mode: params
+            .get("m")
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|mode| (0..=3).contains(mode)),
     };
     if let Ok(mut selected) = LAST_LEADERBOARD_MAP.get_or_init(Mutex::default).lock() {
         selected.insert(domain.to_ascii_lowercase(), map);

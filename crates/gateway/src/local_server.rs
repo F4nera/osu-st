@@ -1,16 +1,19 @@
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, SqliteConnection, SqlitePool};
 
 use crate::{api::web, config::Config, osu_api, osu_api_queue::Work, state::AppState};
 
 pub static SCORE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-static MAP_LOOKUPS: [tokio::sync::Mutex<()>; 16] =
-    [const { tokio::sync::Mutex::const_new(()) }; 16];
+type MapLookupKey = (PathBuf, String, String);
+type MapLookupLocks = HashMap<MapLookupKey, Weak<tokio::sync::Mutex<()>>>;
+static MAP_LOOKUPS: OnceLock<Mutex<MapLookupLocks>> = OnceLock::new();
 
 pub async fn prepare(config: &Config, pool: &SqlitePool) -> Result<()> {
     let (name, password, avatar): (String, String, Option<String>) =
@@ -82,6 +85,7 @@ pub async fn check_player(pool: &SqlitePool, name: &str, secret: &str) -> Result
 #[derive(sqlx::FromRow)]
 struct StoredScore {
     id: i64,
+    userid: i64,
     map_md5: String,
     mode: i64,
     mods: i64,
@@ -94,12 +98,120 @@ struct StoredScore {
     nmiss: i64,
 }
 
+const SCORE_FIELDS: &str =
+    "SELECT id, userid, map_md5, mode, mods, max_combo, n300, n100, n50, ngeki, nkatu, nmiss FROM scores";
+
+async fn recalculate_score(
+    conn: &mut SqliteConnection,
+    score: &StoredScore,
+    path: &Path,
+) -> Result<bool> {
+    let params = crate::pp::ScoreParams {
+        mode: score.mode,
+        mods: score.mods as u32,
+        max_combo: score.max_combo.max(0) as u32,
+        n300: score.n300.max(0) as u32,
+        n100: score.n100.max(0) as u32,
+        n50: score.n50.max(0) as u32,
+        ngeki: score.ngeki.max(0) as u32,
+        nkatu: score.nkatu.max(0) as u32,
+        nmiss: score.nmiss.max(0) as u32,
+    };
+    let path = path.to_owned();
+    let result = tokio::task::spawn_blocking(move || crate::pp::calculate(&path, &params)).await?;
+    if let Some(result) = result {
+        let acc = web::accuracy(
+            score.mode % 4,
+            score.n300,
+            score.n100,
+            score.n50,
+            score.ngeki,
+            score.nkatu,
+            score.nmiss,
+        );
+        sqlx::query(
+            "UPDATE scores SET pp = ?, acc = ?, grade = ?, pp_recalc_pending = 0 WHERE id = ?",
+        )
+        .bind(result.pp)
+        .bind(acc)
+        .bind(web::grade_for(acc, score.mods, true))
+        .bind(score.id)
+        .execute(conn)
+        .await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+async fn pick_best_scores(conn: &mut SqliteConnection, checksum: Option<&str>) -> Result<()> {
+    let mut query = QueryBuilder::new(
+        "WITH ranked AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY userid, map_md5, mode
+                ORDER BY pp DESC, score DESC, id
+            ) AS position FROM scores WHERE status IN (1, 2)",
+    );
+    if let Some(checksum) = checksum {
+        query.push(" AND map_md5 = ").push_bind(checksum);
+    }
+    query.push(
+        ") UPDATE scores SET status = CASE WHEN ranked.position = 1 THEN 2 ELSE 1 END
+          FROM ranked WHERE scores.id = ranked.id",
+    );
+    query.build().execute(conn).await?;
+    Ok(())
+}
+
+pub async fn retry_map_pp(config: &Config, pool: &SqlitePool, checksum: &str) -> Result<()> {
+    let path = crate::beatmaps::osu_file_path(config, checksum);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM scores WHERE pp_recalc_pending = 1 AND map_md5 = ?)",
+    )
+    .bind(checksum)
+    .fetch_one(pool)
+    .await?;
+    if !pending {
+        return Ok(());
+    }
+    let _guard = SCORE_WRITE.lock().await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let scores: Vec<StoredScore> = sqlx::query_as(&format!(
+        "{SCORE_FIELDS} WHERE pp_recalc_pending = 1 AND map_md5 = ? AND status IN (1, 2)",
+    ))
+    .bind(checksum)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut affected = HashSet::new();
+    let mut updated = 0;
+    for score in scores {
+        if recalculate_score(&mut tx, &score, &path).await? {
+            affected.insert((score.userid, score.mode));
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        pick_best_scores(&mut tx, Some(checksum)).await?;
+        for (userid, mode) in affected {
+            web::store_recomputed_stats(&mut tx, userid, mode, true).await?;
+        }
+    }
+    tx.commit().await?;
+    if updated > 0 {
+        tracing::info!(%checksum, updated, "recalculated previously skipped local scores");
+    }
+    Ok(())
+}
+
 pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version >= 2 {
+    if version >= 3 {
         tx.commit().await?;
         return Ok(());
     }
@@ -130,10 +242,9 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
         .await?;
     }
 
-    let scores: Vec<StoredScore> = sqlx::query_as(
-        "SELECT id, map_md5, mode, mods, max_combo, n300, n100, n50, ngeki, nkatu, nmiss
-         FROM scores WHERE status IN (1, 2) ORDER BY map_md5, id",
-    )
+    let scores: Vec<StoredScore> = sqlx::query_as(&format!(
+        "{SCORE_FIELDS} WHERE status IN (1, 2) ORDER BY map_md5, id",
+    ))
     .fetch_all(&mut *tx)
     .await?;
     let mut updated = 0;
@@ -141,56 +252,22 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
     for score in scores {
         let mut path = crate::beatmaps::osu_file_path(config, &score.map_md5);
         if !path.is_file() {
-            if let Ok(map) = crate::pp::find_installed_map(&config.songs_dir, 0, &score.map_md5) {
-                path = map.path;
+            if let Some(installed) = crate::song_index::lookup(&config.songs_dir, &score.map_md5) {
+                path = installed;
             }
         }
-        let params = crate::pp::ScoreParams {
-            mode: score.mode,
-            mods: score.mods as u32,
-            max_combo: score.max_combo.max(0) as u32,
-            n300: score.n300.max(0) as u32,
-            n100: score.n100.max(0) as u32,
-            n50: score.n50.max(0) as u32,
-            ngeki: score.ngeki.max(0) as u32,
-            nkatu: score.nkatu.max(0) as u32,
-            nmiss: score.nmiss.max(0) as u32,
-        };
-        let Some(result) = crate::pp::calculate(&path, &params) else {
+        if recalculate_score(&mut tx, &score, &path).await? {
+            updated += 1;
+        } else {
+            sqlx::query("UPDATE scores SET pp_recalc_pending = 1 WHERE id = ?")
+                .bind(score.id)
+                .execute(&mut *tx)
+                .await?;
             skipped += 1;
-            continue;
-        };
-        let acc = web::accuracy(
-            score.mode % 4,
-            score.n300,
-            score.n100,
-            score.n50,
-            score.ngeki,
-            score.nkatu,
-            score.nmiss,
-        );
-        sqlx::query("UPDATE scores SET pp = ?, acc = ?, grade = ? WHERE id = ?")
-            .bind(result.pp)
-            .bind(acc)
-            .bind(web::grade_for(acc, score.mods, true))
-            .bind(score.id)
-            .execute(&mut *tx)
-            .await?;
-        updated += 1;
+        }
     }
 
-    sqlx::query(
-        "WITH ranked AS (
-            SELECT id, ROW_NUMBER() OVER (
-                PARTITION BY userid, map_md5, mode
-                ORDER BY pp DESC, score DESC, id
-            ) AS position FROM scores WHERE status IN (1, 2)
-         )
-         UPDATE scores SET status = CASE WHEN ranked.position = 1 THEN 2 ELSE 1 END
-         FROM ranked WHERE scores.id = ranked.id",
-    )
-    .execute(&mut *tx)
-    .await?;
+    pick_best_scores(&mut tx, None).await?;
 
     let players: Vec<(i64, i64)> =
         sqlx::query_as("SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores")
@@ -199,7 +276,7 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
     for (id, mode) in players {
         web::store_recomputed_stats(&mut tx, id, mode, true).await?;
     }
-    sqlx::query("PRAGMA user_version = 2")
+    sqlx::query("PRAGMA user_version = 3")
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -212,7 +289,7 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
         if skipped > 0 {
             tracing::warn!(
                 skipped,
-                "kept previous PP for scores whose beatmap could not be calculated"
+                "scheduled PP recalculation for scores whose beatmap is unavailable"
             );
         }
     }
@@ -276,6 +353,8 @@ pub async fn prepare_player(
     } else {
         0
     };
+    let _guard = SCORE_WRITE.lock().await;
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE maps SET status = COALESCE(
             (SELECT status FROM local_map_status WHERE md5 = maps.md5 AND source = ?), ?)
@@ -286,14 +365,15 @@ pub async fn prepare_player(
     .bind(default_status)
     .bind(&config.local_status_source)
     .bind(default_status)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     let players: Vec<(i64, i64)> = sqlx::query_as("SELECT DISTINCT userid, mode FROM scores")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
     for (id, mode) in players {
-        web::recompute_stats_with_policy(pool, id, mode, true).await;
+        web::store_recomputed_stats(&mut tx, id, mode, true).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -305,6 +385,21 @@ pub fn index_songs(config: Config, pool: SqlitePool) {
                     tracing::info!(imported, skipped, "indexed local beatmaps")
                 }
                 Err(error) => tracing::warn!(%error, "local beatmap import failed"),
+            }
+            match sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT map_md5 FROM scores WHERE pp_recalc_pending = 1",
+            )
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(maps) => {
+                    for checksum in maps {
+                        if let Err(error) = retry_map_pp(&config, &pool, &checksum).await {
+                            tracing::warn!(%error, %checksum, "could not retry local score recalculation");
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "could not list pending local PP recalculations"),
             }
         }
     });
@@ -332,18 +427,68 @@ pub fn valid_checksum(md5: &str) -> bool {
 }
 
 pub async fn refresh_map_status(state: &AppState, md5: &str) {
-    let source = state.config.local_status_source.as_str();
+    refresh_map_status_with_cache(&state.config, &state.pool, md5).await;
+}
+
+/// Show the last confirmed status immediately while it is being refreshed.
+pub async fn refresh_visible_map_status(state: &AppState, md5: &str) {
+    let source = &state.config.local_status_source;
     if source.is_empty() || !valid_checksum(md5) {
         return;
     }
-    if let Err(error) = refresh_status(&state.pool, source, &md5.to_ascii_lowercase()).await {
+    let cached: Option<(bool, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT m.frozen, s.status, s.retry_at
+         FROM maps m LEFT JOIN local_map_status s ON s.md5 = m.md5 AND s.source = ?
+         WHERE m.md5 = ?",
+    )
+    .bind(source)
+    .bind(md5)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or_default();
+    let Some((frozen, status, retry_at)) = cached else {
+        return;
+    };
+    if frozen || retry_at.is_some_and(|time| time > chrono::Utc::now().timestamp()) {
+        return;
+    }
+    if status.is_some() {
+        let config = state.config.clone();
+        let pool = state.pool.clone();
+        let md5 = md5.to_owned();
+        tokio::spawn(async move {
+            refresh_map_status_with_cache(&config, &pool, &md5).await;
+        });
+    } else {
+        refresh_map_status(state, md5).await;
+    }
+}
+
+async fn refresh_map_status_with_cache(config: &Config, pool: &SqlitePool, md5: &str) {
+    let source = config.local_status_source.as_str();
+    if source.is_empty() || !valid_checksum(md5) {
+        return;
+    }
+    let md5 = md5.to_ascii_lowercase();
+    let lock = {
+        let mut locks = MAP_LOOKUPS.get_or_init(Mutex::default).lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = (config.data_dir.clone(), source.to_owned(), md5.clone());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        }
+    };
+    let _guard = lock.lock().await;
+    if let Err(error) = refresh_status(pool, source, &md5).await {
         tracing::warn!(%source, %md5, %error, "local map status refresh failed");
     }
 }
 
 async fn refresh_status(pool: &SqlitePool, source: &str, md5: &str) -> Result<()> {
-    let bucket = md5.as_bytes()[0] as usize % MAP_LOOKUPS.len();
-    let _map_lookup = MAP_LOOKUPS[bucket].lock().await;
     let now = chrono::Utc::now().timestamp();
     // Reserve a retry window before issuing the request to coalesce lookups of
     // the same map and keep using the last confirmed value on network failure.
@@ -403,21 +548,21 @@ async fn refresh_status(pool: &SqlitePool, source: &str, md5: &str) -> Result<()
             .await?
             .rows_affected()
             != 0;
-    tx.commit().await?;
     if changed {
-        update_map_players(pool, md5).await?;
+        update_map_players(&mut tx, md5).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
-async fn update_map_players(pool: &SqlitePool, md5: &str) -> Result<()> {
+async fn update_map_players(conn: &mut SqliteConnection, md5: &str) -> Result<()> {
     let players: Vec<(i64, i64)> =
         sqlx::query_as("SELECT DISTINCT userid, mode FROM scores WHERE map_md5 = ?")
             .bind(md5)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?;
     for (id, mode) in players {
-        web::recompute_stats_with_policy(pool, id, mode, true).await;
+        web::store_recomputed_stats(conn, id, mode, true).await?;
     }
     Ok(())
 }
@@ -445,15 +590,19 @@ async fn change_map_status(state: &AppState, md5: &str, argument: Option<&str>) 
             .fetch_optional(pool)
             .await?;
     let Some((title, version, mut status, mut manual)) = map else {
-        return Ok("Р’С‹Р±РµСЂРё РєР°СЂС‚Сѓ РёР· Songs Рё РґРѕР¶РґРёСЃСЊ РµС‘ РёРЅРґРµРєСЃР°С†РёРё.".into());
+        return Ok(
+            "Р’С‹Р±РµСЂРё РєР°СЂС‚Сѓ РёР· Songs Рё РґРѕР¶РґРёСЃСЊ РµС‘ РёРЅРґРµРєСЃР°С†РёРё."
+                .into(),
+        );
     };
     let auto = argument.is_some_and(|arg| arg.eq_ignore_ascii_case("auto"));
     if let Some(arg) = argument {
+        let mut tx = pool.begin().await?;
         let cached: Option<i64> = if auto && !source.is_empty() {
             sqlx::query_scalar("SELECT status FROM local_map_status WHERE md5 = ? AND source = ?")
                 .bind(md5)
                 .bind(source)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?
                 .flatten()
         } else {
@@ -473,9 +622,10 @@ async fn change_map_status(state: &AppState, md5: &str, argument: Option<&str>) 
             .bind(status)
             .bind(manual)
             .bind(md5)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        update_map_players(pool, md5).await?;
+        update_map_players(&mut tx, md5).await?;
+        tx.commit().await?;
     }
     drop(_guard);
     if auto {
@@ -570,7 +720,7 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    let pool = if version < 2 {
+    let pool = if version < 3 {
         pool.close().await;
         let pool = crate::db::connect(config).await?;
         prepare_score_modes(config, &pool).await?;

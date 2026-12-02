@@ -716,13 +716,9 @@ async fn pp_chat_packet(domain: &str, command: chat::PpCommand) -> Vec<u8> {
             map_for_calculation.set_id,
             &map_for_calculation.checksum,
         )?;
-        let results = accuracies
-            .iter()
-            .map(|accuracy| {
-                crate::pp::full_combo(&installed.path, mods, *accuracy)
-                    .ok_or_else(|| "Не удалось рассчитать PP этой карты.".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let results =
+            crate::pp::full_combo(&installed.path, map_for_calculation.mode, mods, &accuracies)
+                .ok_or_else(|| "Не удалось рассчитать PP этой карты.".to_string())?;
         Ok::<_, String>((results, accuracies, mods, installed.beatmap_id))
     })
     .await;

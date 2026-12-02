@@ -267,6 +267,23 @@ impl AppConfig {
         self.profiles.iter_mut().find(|p| p.id == id)
     }
 
+    pub fn move_profile(&mut self, source: &str, target: &str, after: bool) -> bool {
+        let Some(from) = self.profiles.iter().position(|profile| profile.id == source) else {
+            return false;
+        };
+        let Some(target) = self.profiles.iter().position(|profile| profile.id == target) else {
+            return false;
+        };
+        let insertion = target + usize::from(after);
+        let to = insertion - usize::from(from < insertion);
+        if from == to {
+            return false;
+        }
+        let profile = self.profiles.remove(from);
+        self.profiles.insert(to, profile);
+        true
+    }
+
     pub fn activate_profile(&mut self, id: &str) {
         if let Some(profile) = self.profile_mut(id) {
             profile.enabled = true;

@@ -13,6 +13,7 @@ mod packets;
 mod pp;
 mod public_beatmaps;
 mod replay_import;
+mod song_index;
 mod state;
 mod tls;
 

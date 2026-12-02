@@ -286,20 +286,22 @@ pub(super) fn local_web_login(
     password: &str,
     alias: &str,
 ) -> Option<Credentials> {
-    let account = local_account(index)?;
-    let target = (account.name.clone(), account.password_hash.clone());
     let session = SESSION.lock().unwrap();
     if session.index != index {
         return None;
     }
+    let target = session
+        .active_web_login
+        .as_ref()
+        .or(session.client_login.as_ref())?;
     session
         .accepts_login(
             username,
             password,
-            Some(&target),
+            None,
             [&profile_alias(0), alias, alias],
         )
-        .then_some(target)
+        .then(|| target.clone())
 }
 
 fn profile_alias(index: usize) -> String {
@@ -433,9 +435,13 @@ pub(super) fn save_login(
 pub(super) async fn switch(name: &str, headers: &HeaderMap) -> Vec<u8> {
     trace(format_args!("received !profile command"));
     match prepare_switch(name, headers).await {
-        Ok(name) => {
-            let mut reply =
-                chat::chat_packet(&format!("Вход на {name} подтверждён. Переподключаю."));
+        Ok((name, can_submit)) => {
+            let mut reply = chat::chat_packet(&format!("Вход на {name} подтверждён. Переподключаю."));
+            if !can_submit {
+                reply.extend(chat::chat_packet(
+                    "Для отправки скоров выбери этот профиль в osu!ST и запусти игру через менеджер.",
+                ));
+            }
             reply.extend(Message::serialize(Restart { milliseconds: 100 }));
             reply
         }
@@ -446,7 +452,7 @@ pub(super) async fn switch(name: &str, headers: &HeaderMap) -> Vec<u8> {
     }
 }
 
-async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'static str> {
+async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<(String, bool), &'static str> {
     let accounts = ACCOUNTS
         .get()
         .ok_or("Переключение доступно при запуске через osu!ST.")?;
@@ -507,7 +513,7 @@ async fn prepare_switch(name: &str, headers: &HeaderMap) -> Result<String, &'sta
     trace(format_args!(
         "target login accepted; awaiting client reconnect"
     ));
-    Ok(target.name.clone())
+    Ok((target.name.clone(), index == 0 && target.is_local))
 }
 
 async fn prepare_local_login(index: usize, original: &[u8]) -> Result<PreparedLogin, &'static str> {

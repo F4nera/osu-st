@@ -92,11 +92,10 @@ async fn fetch_stats(pool: &SqlitePool, user_id: i64, mode: i64) -> UserStats {
 async fn session_stats(state: &AppState, session: &Session) -> UserStats {
     let mode = {
         let status = session.status.lock().await;
-        let mode = status.mode as i64;
         if state.config.managed_local {
-            crate::local_server::score_mode(mode, status.mods as i64)
+            status.local_score_mode()
         } else {
-            mode
+            status.mode as i64
         }
     };
     fetch_stats(&state.pool, session.user_id as i64, mode).await
@@ -105,6 +104,63 @@ async fn session_stats(state: &AppState, session: &Session) -> UserStats {
 async fn panel(state: &AppState, session: &Session) -> Vec<u8> {
     let stats = session_stats(state, session).await;
     packets::user_panel(session, &stats).await
+}
+
+async fn publish_selected_stats(state: &AppState, session: &Session, mode: i64) {
+    let stats = fetch_stats(&state.pool, session.user_id as i64, mode).await;
+    let status = session.status.lock().await;
+    if status.local_score_mode() == mode {
+        session
+            .enqueue(&packets::stats_for_status(session, &status, &stats))
+            .await;
+    }
+}
+
+pub(super) async fn select_leaderboard(
+    state: &AppState,
+    session: &Session,
+    checksum: &str,
+    ruleset: i64,
+    view: i64,
+    mods: Option<i64>,
+) {
+    const VARIANT_MODS: u32 = (1 << 7) | (1 << 13);
+    let mut status = session.status.lock().await;
+    status.selected_map =
+        crate::local_server::valid_checksum(checksum).then(|| checksum.to_owned());
+    let Some(mods) = mods.and_then(|mods| u32::try_from(mods).ok()) else {
+        return;
+    };
+    let Ok(ruleset) = Mode::try_from(ruleset as u8) else {
+        return;
+    };
+    if status.has_active_play() {
+        return;
+    }
+    let variant = if ruleset == Mode::Standard {
+        mods & VARIANT_MODS
+    } else {
+        0
+    };
+    // Other leaderboard tabs may send zero even if a mod is selected.
+    // Clear the variant from the same view that reported it, or from the
+    // selected-mods tab where zero is explicitly the NoMod selection.
+    if ruleset == status.mode
+        && variant == 0
+        && view != 2
+        && status.leaderboard_mods_view != Some(view)
+    {
+        return;
+    }
+    let previous = status.local_score_mode();
+    status.mode = ruleset;
+    status.mods = (status.mods & !VARIANT_MODS) | variant;
+    status.leaderboard_mods_view = (variant != 0).then_some(view);
+    let mode = status.local_score_mode();
+    drop(status);
+    if mode != previous {
+        publish_selected_stats(state, session, mode).await;
+    }
 }
 
 pub(super) async fn publish_completed_score(
@@ -117,21 +173,20 @@ pub(super) async fn publish_completed_score(
     let Some(session) = state.session_by_user(user_id).await else {
         return;
     };
-    {
-        let mut status = session.status.lock().await;
-        if crate::local_server::score_mode(status.mode as i64, status.mods as i64) != mode {
-            return;
-        }
-        // An older HTTP submission must not reset the status of the next play.
-        if status.action == Action::Submitting
-            && (status.map_md5.is_empty() || status.map_md5.eq_ignore_ascii_case(map_md5))
-        {
-            status.action = Action::Ranking;
-            status.info_text.clear();
-        }
+    let mut status = session.status.lock().await;
+    if status.local_score_mode() != mode {
+        return;
     }
-    let packet = packets::stats(&session, stats).await;
-    session.enqueue(&packet).await;
+    // An older HTTP submission must not reset the status of the next play.
+    if status.action == Action::Submitting
+        && (status.map_md5.is_empty() || status.map_md5.eq_ignore_ascii_case(map_md5))
+    {
+        status.action = Action::Ranking;
+        status.info_text.clear();
+    }
+    session
+        .enqueue(&packets::stats_for_status(&session, &status, stats))
+        .await;
 }
 
 /// osu!stable reads the `cho-token` header unconditionally, even when the
@@ -393,14 +448,34 @@ async fn handle_packet(
         MessageType::ChangeAction => {
             if let Ok(packet) = ChangeAction::read_from(&mut reader) {
                 let mut status = session.status.lock().await;
+                let previous_mode = status.local_score_mode();
                 status.action = packet.action.action;
                 status.info_text = packet.action.info_text.to_string();
-                status.map_md5 = packet.action.beatmap_md5.to_string();
+                let checksum = packet.action.beatmap_md5;
+                let map_changed = !checksum.eq_ignore_ascii_case(&status.map_md5)
+                    && (crate::local_server::valid_checksum(checksum)
+                        || crate::local_server::valid_checksum(&status.map_md5));
+                if (map_changed || status.mode != packet.action.mode)
+                    && status
+                        .selected_map
+                        .as_ref()
+                        .is_some_and(|selected| !selected.eq_ignore_ascii_case(checksum))
+                {
+                    status.selected_map = None;
+                }
+                status.map_md5 = checksum.to_owned();
                 status.mods = packet.action.mods.bits();
                 status.mode = packet.action.mode;
                 status.map_id = packet.action.beatmap_id;
+                let mode = status.local_score_mode();
+                if mode != previous_mode {
+                    status.leaderboard_mods_view = None;
+                }
                 drop(status);
 
+                if state.config.managed_local && mode != previous_mode {
+                    publish_selected_stats(state, session, mode).await;
+                }
                 let panel = panel(&state, session).await;
                 state.broadcast(&panel, Some(session.user_id)).await;
             }
@@ -523,13 +598,25 @@ async fn handle_public_chat(
     let command = text.split_whitespace().next().unwrap_or_default();
     if state.config.managed_local && command.eq_ignore_ascii_case("!status") {
         if target == "#osu!ST" {
-            let selected = state.local_selected_map.read().await.clone();
-            let md5 = match selected {
-                Some(md5) => md5,
-                None => session.status.lock().await.map_md5.clone(),
-            };
             let argument = text.split_whitespace().nth(1);
-            let reply = crate::local_server::map_status(state, &md5, argument).await;
+            let target_map = {
+                let status = session.status.lock().await;
+                let active = status
+                    .has_active_play()
+                    .then_some(status.map_md5.as_str())
+                    .filter(|md5| crate::local_server::valid_checksum(md5));
+                match (status.selected_map.as_deref(), active) {
+                    (Some(selected), Some(active)) if !selected.eq_ignore_ascii_case(active) => {
+                        None
+                    }
+                    (selected, active) => selected.or(active).map(str::to_ascii_lowercase),
+                }
+            };
+            let reply = if let Some(md5) = target_map {
+                crate::local_server::map_status(state, &md5, argument).await
+            } else {
+                "Сначала открой лидерборд нужной сложности, затем повтори !status.".into()
+            };
             let message = IrcMessage {
                 sender: "osu!ST",
                 text: &reply,

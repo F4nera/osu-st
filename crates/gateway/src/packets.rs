@@ -3,7 +3,7 @@ use bancho_protocol::messages::Message;
 use bancho_protocol::structures::{Mode, UserAction};
 
 use crate::models::UserStats;
-use crate::state::Session;
+use crate::state::{PlayerStatus, Session};
 
 pub fn presence(session: &Session, mode: Mode, silence_end: i64) -> Vec<u8> {
     let _ = silence_end;
@@ -26,6 +26,10 @@ pub async fn presence_for(session: &Session) -> Vec<u8> {
 
 pub async fn stats(session: &Session, user_stats: &UserStats) -> Vec<u8> {
     let status = session.status.lock().await;
+    stats_for_status(session, &status, user_stats)
+}
+
+pub fn stats_for_status(session: &Session, status: &PlayerStatus, user_stats: &UserStats) -> Vec<u8> {
     let action = UserAction {
         action: status.action,
         info_text: &status.info_text,

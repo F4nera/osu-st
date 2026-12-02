@@ -323,7 +323,7 @@ fn fmt_float(value: f64) -> String {
 
 fn direct_diff_line(map: &crate::osu_api::OnlineBeatmap) -> String {
     format!(
-        "[{}в­ђ] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
+        "[{}Р В Р’В Р В РІР‚В Р В РІР‚в„ўР вЂ™Р’В­Р В Р Р‹Р Р†Р вЂљРІвЂћСћ] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
         format!("{:.2}", map.stars),
         direct_text_field(&map.version),
         fmt_float(map.cs),
@@ -564,7 +564,7 @@ pub async fn get_beatmap_info(
         };
 
         if refresh_status {
-            crate::local_server::refresh_map_status(&state, &map.md5).await;
+            crate::local_server::refresh_visible_map_status(&state, &map.md5).await;
             map.status = sqlx::query_scalar("SELECT status FROM maps WHERE md5 = ?")
                 .bind(&map.md5)
                 .fetch_one(&state.pool)
@@ -627,7 +627,7 @@ pub struct ScoresQuery {
     #[serde(default)]
     pub i: i64,
     #[serde(default)]
-    pub mods: i64,
+    pub mods: Option<i64>,
     #[serde(default)]
     pub h: String,
     #[serde(default)]
@@ -640,7 +640,6 @@ struct LeaderRow {
     pub userid: i64,
     pub username: String,
     pub score: i64,
-    pub pp: f64,
     pub max_combo: i64,
     pub n300: i64,
     pub n100: i64,
@@ -651,9 +650,12 @@ struct LeaderRow {
     pub mods: i64,
     pub perfect: i64,
     pub submitted_at: i64,
+    pub has_replay: bool,
+    pub rank: i64,
+    pub position: i64,
 }
 
-fn score_listing(row: &LeaderRow, rank: i64, has_replay: bool) -> String {
+fn score_listing(row: &LeaderRow) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         row.id,
@@ -669,20 +671,10 @@ fn score_listing(row: &LeaderRow, rank: i64, has_replay: bool) -> String {
         row.perfect,
         row.mods,
         row.userid,
-        rank,
+        row.rank,
         row.submitted_at,
-        if has_replay { 1 } else { 0 }
+        i32::from(row.has_replay)
     )
-}
-
-async fn has_replay(pool: &SqlitePool, score_id: i64) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT 1 FROM replays WHERE score_id = ? LIMIT 1")
-        .bind(score_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
 }
 
 async fn map_rank(pool: &SqlitePool, map_md5: &str, mode: i64, pp: f64, score: i64) -> i64 {
@@ -710,11 +702,19 @@ pub async fn get_scores(
 
     if state.config.managed_local {
         query.c.make_ascii_lowercase();
-        if crate::local_server::valid_checksum(&query.c) {
-            *state.local_selected_map.write().await = Some(query.c.clone());
+        if let Some(session) = state.session_by_user(user.id as i32).await {
+            super::bancho::select_leaderboard(
+                &state,
+                &session,
+                &query.c,
+                query.m.clamp(0, 3),
+                query.v,
+                query.mods,
+            )
+            .await;
         }
         beatmaps::ensure_local_map(&state.pool, &state.config, &query.c, query.i).await;
-        crate::local_server::refresh_map_status(&state, &query.c).await;
+        crate::local_server::refresh_visible_map_status(&state, &query.c).await;
     }
     let map = sqlx::query_as::<_, Beatmap>("SELECT * FROM maps WHERE md5 = ? LIMIT 1")
         .bind(&query.c)
@@ -744,11 +744,18 @@ pub async fn get_scores(
         return text(format!("{}|false", map.status));
     }
 
+    let max_view = if state.config.managed_local && !state.config.local_supporter {
+        1
+    } else {
+        4
+    };
+    let leaderboard_type = query.v.clamp(0, max_view);
     let selected_mode = query.m.clamp(0, 3);
+    let mods = query.mods.unwrap_or_default();
     let mut mode = selected_mode;
     if state.config.managed_local {
-        mode = crate::local_server::score_mode(selected_mode, query.mods);
-        if mode == selected_mode && query.mods == 0 {
+        mode = crate::local_server::score_mode(selected_mode, mods);
+        if leaderboard_type != 2 && mode == selected_mode && mods == 0 {
             if let Some(session) = state.session_by_user(user.id as i32).await {
                 let status = session.status.lock().await;
                 if status.mode as i64 == selected_mode {
@@ -757,78 +764,21 @@ pub async fn get_scores(
             }
         }
     }
-    let max_view = if state.config.managed_local && !state.config.local_supporter {
-        1
-    } else {
-        4
-    };
-    let leaderboard_type = query.v.clamp(0, max_view);
-
-    let mut qb = QueryBuilder::new(
-        "SELECT s.id, s.userid, u.username, s.score, s.pp, s.max_combo, s.n300, s.n100, s.n50, \
-         s.nmiss, s.ngeki, s.nkatu, s.mods, s.perfect, s.submitted_at \
-         FROM scores s JOIN users u ON u.id = s.userid \
-         WHERE s.map_md5 = ",
-    );
-    qb.push_bind(&map.md5)
-        .push(" AND s.mode = ")
-        .push_bind(mode)
-        .push(" AND s.status = 2");
-
-    match leaderboard_type {
-        0 => {
-            qb.push(" AND s.userid = ").push_bind(user.id);
-        }
-        2 => {
-            qb.push(" AND s.mods = ").push_bind(query.mods);
-        }
-        3 => {
-            let mut friend_ids: Vec<i64> =
-                sqlx::query_scalar("SELECT user2 FROM relationships WHERE user1 = ? AND kind = 0")
-                    .bind(user.id)
-                    .fetch_all(&state.pool)
-                    .await
-                    .unwrap_or_default();
-            friend_ids.push(user.id);
-            qb.push(" AND s.userid IN (");
-            let mut first = true;
-            for id in friend_ids {
-                if !first {
-                    qb.push(", ");
-                }
-                qb.push_bind(id);
-                first = false;
+    let rows =
+        match leaderboard_rows(&state.pool, &map.md5, mode, &user, leaderboard_type, mods).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "could not load local map leaderboard");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            qb.push(")");
+        };
+    let visible = |row: &&LeaderRow| {
+        if leaderboard_type == 0 {
+            row.userid == user.id
+        } else {
+            row.position <= 50
         }
-        4 => {
-            qb.push(" AND u.country = ").push_bind(user.country.clone());
-        }
-        _ => {}
-    }
-
-    qb.push(" ORDER BY s.pp DESC, s.score DESC LIMIT 50");
-
-    let rows: Vec<LeaderRow> = qb
-        .build_query_as::<LeaderRow>()
-        .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default();
-
-    let personal_best = sqlx::query_as::<_, LeaderRow>(
-        "SELECT s.id, s.userid, u.username, s.score, s.pp, s.max_combo, s.n300, s.n100, s.n50, \
-         s.nmiss, s.ngeki, s.nkatu, s.mods, s.perfect, s.submitted_at \
-         FROM scores s JOIN users u ON u.id = s.userid \
-         WHERE s.map_md5 = ? AND s.userid = ? AND s.mode = ? AND s.status = 2 \
-         ORDER BY s.pp DESC, s.score DESC LIMIT 1",
-    )
-    .bind(&map.md5)
-    .bind(user.id)
-    .bind(mode)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    };
 
     let rating: f64 =
         sqlx::query_scalar("SELECT COALESCE(AVG(rating), 0.0) FROM ratings WHERE map_md5 = ?")
@@ -844,7 +794,7 @@ pub async fn get_scores(
             map.status,
             map.id,
             public_set_id,
-            rows.len()
+            rows.iter().filter(visible).count()
         ),
         format!(
             "0\n{} - {} [{}]\n{:.1}",
@@ -852,20 +802,75 @@ pub async fn get_scores(
         ),
     ];
 
-    if let Some(best) = &personal_best {
-        let rank = map_rank(&state.pool, &map.md5, mode, best.pp, best.score).await;
-        let replay = has_replay(&state.pool, best.id).await;
-        lines.push(score_listing(best, rank, replay));
+    if let Some(best) = rows.iter().find(|row| row.userid == user.id) {
+        lines.push(score_listing(best));
     } else {
         lines.push(String::new());
     }
 
-    for (index, row) in rows.iter().enumerate() {
-        let replay = has_replay(&state.pool, row.id).await;
-        lines.push(score_listing(row, index as i64 + 1, replay));
+    for row in rows.iter().filter(visible) {
+        lines.push(score_listing(row));
     }
-
     text(lines.join("\n"))
+}
+
+async fn leaderboard_rows(
+    pool: &SqlitePool,
+    checksum: &str,
+    mode: i64,
+    user: &User,
+    view: i64,
+    mods: i64,
+) -> Result<Vec<LeaderRow>, sqlx::Error> {
+    let mut qb = QueryBuilder::new(
+        "WITH candidates AS (
+           SELECT s.id, s.userid, u.username, s.score, s.pp, s.max_combo, s.n300, s.n100, s.n50,
+                  s.nmiss, s.ngeki, s.nkatu, s.mods, s.perfect, s.submitted_at,
+                  ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY s.pp DESC, s.score DESC, s.id) AS best
+           FROM scores s JOIN users u ON u.id = s.userid
+           WHERE s.map_md5 = ",
+    );
+    qb.push_bind(checksum)
+        .push(" AND s.mode = ")
+        .push_bind(mode);
+    if view == 2 {
+        qb.push(" AND s.status IN (1, 2) AND s.mods = ")
+            .push_bind(mods);
+    } else {
+        qb.push(" AND s.status = 2");
+    }
+    match view {
+        3 => {
+            qb.push(" AND (s.userid = ").push_bind(user.id);
+            qb.push(
+                " OR EXISTS (
+                SELECT 1 FROM relationships f WHERE f.user1 = ",
+            );
+            qb.push_bind(user.id)
+                .push(" AND f.user2 = s.userid AND f.kind = 0))");
+        }
+        4 => {
+            qb.push(" AND u.country = ").push_bind(&user.country);
+        }
+        _ => {}
+    }
+    qb.push(
+        "), ranked AS (
+        SELECT candidates.*,
+               RANK() OVER (ORDER BY pp DESC, score DESC) AS rank,
+               ROW_NUMBER() OVER (ORDER BY pp DESC, score DESC, id) AS position
+        FROM candidates WHERE best = 1
+        )
+        SELECT ranked.*, EXISTS(SELECT 1 FROM replays r WHERE r.score_id = ranked.id) AS has_replay
+        FROM ranked WHERE ",
+    );
+    if view != 0 {
+        qb.push("position <= 50 OR ");
+    }
+    qb.push("userid = ")
+        .push_bind(user.id)
+        .push(" ORDER BY position");
+    qb.build_query_as::<LeaderRow>().fetch_all(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,7 +1320,10 @@ pub(super) async fn submit(
     // The displayed nickname can change during a reconnect, so the authenticated
     // user ID scopes the key separately.
     let submission_key = state.config.managed_local.then(|| {
-        format!("{:x}", md5::compute(format!("{map_md5}:{}", data.join(":"))))
+        format!(
+            "{:x}",
+            md5::compute(format!("{map_md5}:{}", data.join(":")))
+        )
     });
     let duplicate: Option<i64> = if let Some(key) = &submission_key {
         match sqlx::query_scalar("SELECT id FROM scores WHERE userid = ? AND submission_key = ?")
@@ -1346,8 +1354,51 @@ pub(super) async fn submit(
         .ok()
         .flatten()
     };
-    if duplicate.is_some() {
-        return text("error: no");
+    if let Some(score_id) = duplicate {
+        if submission_key.is_none() {
+            return text("error: no");
+        }
+        let stored = match sqlx::query_as::<_, Score>("SELECT * FROM scores WHERE id = ?")
+            .bind(score_id)
+            .fetch_one(&state.pool)
+            .await
+        {
+            Ok(score) if score.status != 0 => score,
+            Ok(_) => return text("error: no"),
+            Err(error) => {
+                tracing::warn!(%error, score_id, "could not load accepted score");
+                return empty();
+            }
+        };
+        let stats = fetch_stats(&state.pool, user.id, stored.mode).await;
+        let rank = map_rank(&state.pool, &map.md5, stored.mode, stored.pp, stored.score).await;
+        super::bancho::publish_completed_score(
+            &state,
+            user.id as i32,
+            &map.md5,
+            stored.mode,
+            &stats,
+        )
+        .await;
+        return submission_response(
+            &state,
+            &map,
+            user.id,
+            SubmissionChart {
+                score_id,
+                score_value: stored.score,
+                max_combo: stored.max_combo,
+                acc: stored.acc,
+                pp_value: stored.pp,
+                previous_best: None,
+                map_rank_before: None,
+                map_rank_after: rank,
+                previous_stats: &stats,
+                current_stats: &stats,
+                new_score: false,
+            },
+        )
+        .await;
     }
 
     // Akatsuki's local status values are 2=Ranked and 3=Approved. Pending,
@@ -1356,23 +1407,24 @@ pub(super) async fn submit(
     let mut pp_value = 0.0;
     if passed && pp_eligible {
         let path = beatmaps::osu_file_path(&state.config, &map.md5);
-        if path.exists() {
-            if let Some(result) = pp::calculate(
-                &path,
-                &ScoreParams {
-                    mode: base_mode,
-                    mods: mods as u32,
-                    max_combo: max_combo.max(0) as u32,
-                    n300: n300.max(0) as u32,
-                    n100: n100.max(0) as u32,
-                    n50: n50.max(0) as u32,
-                    ngeki: ngeki.max(0) as u32,
-                    nkatu: nkatu.max(0) as u32,
-                    nmiss: nmiss.max(0) as u32,
-                },
-            ) {
-                pp_value = result.pp;
-            }
+        let params = ScoreParams {
+            mode: base_mode,
+            mods: mods as u32,
+            max_combo: max_combo.max(0) as u32,
+            n300: n300.max(0) as u32,
+            n100: n100.max(0) as u32,
+            n50: n50.max(0) as u32,
+            ngeki: ngeki.max(0) as u32,
+            nkatu: nkatu.max(0) as u32,
+            nmiss: nmiss.max(0) as u32,
+        };
+        if let Ok(Some(result)) =
+            tokio::task::spawn_blocking(move || pp::calculate(&path, &params)).await
+        {
+            pp_value = result.pp;
+        } else if state.config.managed_local {
+            tracing::warn!(md5 = %map.md5, "waiting for beatmap data before saving local score");
+            return empty();
         }
     }
 
@@ -1564,6 +1616,60 @@ pub(super) async fn submit(
 
     let map_rank_after = map_rank(&state.pool, &map.md5, mode, pp_value, score_value).await;
 
+    submission_response(
+        &state,
+        &map,
+        user.id,
+        SubmissionChart {
+            score_id,
+            score_value,
+            max_combo,
+            acc,
+            pp_value,
+            previous_best: previous_best.as_ref(),
+            map_rank_before,
+            map_rank_after,
+            previous_stats: &previous_stats,
+            current_stats: &current_stats,
+            new_score: true,
+        },
+    )
+    .await
+}
+
+struct SubmissionChart<'a> {
+    score_id: i64,
+    score_value: i64,
+    max_combo: i64,
+    acc: f64,
+    pp_value: f64,
+    previous_best: Option<&'a Score>,
+    map_rank_before: Option<i64>,
+    map_rank_after: i64,
+    previous_stats: &'a UserStats,
+    current_stats: &'a UserStats,
+    new_score: bool,
+}
+
+async fn submission_response(
+    state: &AppState,
+    map: &Beatmap,
+    user_id: i64,
+    chart: SubmissionChart<'_>,
+) -> Response {
+    let SubmissionChart {
+        score_id,
+        score_value,
+        max_combo,
+        acc,
+        pp_value,
+        previous_best,
+        map_rank_before,
+        map_rank_after,
+        previous_stats,
+        current_stats,
+        new_score,
+    } = chart;
     let beatmap_chart = [
         chart_entry(
             "rank",
@@ -1572,33 +1678,27 @@ pub(super) async fn submit(
         ),
         chart_entry(
             "rankedScore",
-            previous_best
-                .as_ref()
-                .map(|best| chart_value_i64(best.score)),
+            previous_best.map(|best| chart_value_i64(best.score)),
             chart_value_i64(score_value),
         ),
         chart_entry(
             "totalScore",
-            previous_best
-                .as_ref()
-                .map(|best| chart_value_i64(best.score)),
+            previous_best.map(|best| chart_value_i64(best.score)),
             chart_value_i64(score_value),
         ),
         chart_entry(
             "maxCombo",
-            previous_best
-                .as_ref()
-                .map(|best| chart_value_i64(best.max_combo)),
+            previous_best.map(|best| chart_value_i64(best.max_combo)),
             chart_value_i64(max_combo),
         ),
         chart_entry(
             "accuracy",
-            previous_best.as_ref().map(|best| chart_value_f64(best.acc)),
+            previous_best.map(|best| chart_value_f64(best.acc)),
             chart_value_f64(acc),
         ),
         chart_entry(
             "pp",
-            previous_best.as_ref().map(|best| chart_value_f64(best.pp)),
+            previous_best.map(|best| chart_value_f64(best.pp)),
             chart_value_f64(pp_value),
         ),
         format!("onlineScoreId:{score_id}"),
@@ -1641,12 +1741,12 @@ pub(super) async fn submit(
     .join("|");
 
     let base_url = state.config.base_url();
-    let public_set_id = public_set_id(&state.pool, &map).await;
+    let public_set_id = public_set_id(&state.pool, map).await;
     let mut parts = vec![
         format!("beatmapId:{}", map.id),
         format!("beatmapSetId:{}", public_set_id),
-        format!("beatmapPlaycount:{}", map.plays + 1),
-        format!("beatmapPasscount:{}", map.passes + 1),
+        format!("beatmapPlaycount:{}", map.plays + i64::from(new_score)),
+        format!("beatmapPasscount:{}", map.passes + i64::from(new_score)),
         format!("approvedDate:{}", map.last_update),
         "\n".to_string(),
         "chartId:beatmap".to_string(),
@@ -1655,7 +1755,7 @@ pub(super) async fn submit(
         beatmap_chart,
         "\n".to_string(),
         "chartId:overall".to_string(),
-        format!("chartUrl:{base_url}/u/{}", user.id),
+        format!("chartUrl:{base_url}/u/{user_id}"),
         "chartName:Overall Ranking".to_string(),
         overall_chart,
     ];

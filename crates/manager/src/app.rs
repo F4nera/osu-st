@@ -75,6 +75,7 @@ pub struct App {
     hosts_ok: bool,
     last_fs_check: Instant,
     dirty: bool,
+    save_retry_at: Option<Instant>,
     toast: Option<(String, Instant, bool)>,
     api_rx: Option<Receiver<ApiCheckMessage>>,
     api_result: Option<Result<String, String>>,
@@ -126,6 +127,7 @@ impl App {
             hosts_ok,
             last_fs_check: Instant::now(),
             dirty: false,
+            save_retry_at: None,
             toast: None,
             api_rx: None,
             api_result: None,
@@ -202,17 +204,22 @@ impl App {
     fn save(&mut self) {
         self.config.language = self.lang;
         if let Err(err) = self.config.save() {
-            self.note(
-                format!(
+            if self.save_retry_at.is_none() {
+                let message = format!(
                     "{}: {err:#}",
                     tr(
                         self.lang,
                         "не удалось сохранить настройки",
                         "cannot save settings"
                     )
-                ),
-                true,
-            );
+                );
+                self.note(&message, true);
+                self.toast(message, true);
+            }
+            self.save_retry_at = Some(Instant::now() + Duration::from_secs(2));
+        } else {
+            self.dirty = false;
+            self.save_retry_at = None;
         }
     }
 
@@ -763,16 +770,14 @@ impl App {
             }
             Err(err) => {
                 gateway.stop();
-                if let Some(change) = change {
-                    match change.restore() {
-                        Ok(()) => {
-                            self.config.restore_gateway_login_owners(&previous_config);
-                            if let Err(error) = self.config.save() {
-                                self.note(format!("osu!ST: {error:#}"), true);
-                            }
+                match change.map(session::SessionChange::restore).transpose() {
+                    Ok(_) => {
+                        self.config.restore_gateway_login_owners(&previous_config);
+                        if let Err(error) = self.config.save() {
+                            self.note(format!("osu!ST: {error:#}"), true);
                         }
-                        Err(restore) => self.note(format!("osu!.cfg: {restore:#}"), true),
                     }
+                    Err(restore) => self.note(format!("osu!.cfg: {restore:#}"), true),
                 }
                 self.note(
                     format!(
@@ -1010,7 +1015,7 @@ impl App {
     }
 
     fn ui_servers(&mut self, ui: &mut egui::Ui) {
-        struct ProfileDrag(usize);
+        struct ProfileDrag(String);
 
         let lang = self.lang;
         page_header(
@@ -1068,7 +1073,9 @@ impl App {
                                     )
                                 })
                                 .inner;
-                            response.dnd_set_drag_payload(ProfileDrag(row));
+                            if response.drag_started() {
+                                response.dnd_set_drag_payload(ProfileDrag(other.id.clone()));
+                            }
                             if response.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                             }
@@ -1077,11 +1084,14 @@ impl App {
                             }
                             if let Some(from) = response.dnd_hover_payload::<ProfileDrag>() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                let Some(source) = self.config.profiles.iter().position(|profile| profile.id == from.0) else {
+                                    continue;
+                                };
                                 let after =
                                     pointer.is_some_and(|pos| pos.y >= response.rect.center().y);
                                 let insertion = row + usize::from(after);
-                                let to = insertion - usize::from(from.0 < insertion);
-                                if to == from.0 {
+                                let to = insertion - usize::from(source < insertion);
+                                if to == source {
                                     continue;
                                 }
                                 let y = if after {
@@ -1094,8 +1104,8 @@ impl App {
                                     y,
                                     egui::Stroke::new(2.0, LAVENDER),
                                 );
-                                if response.dnd_release_payload::<ProfileDrag>().is_some() {
-                                    reorder = Some((from.0, to));
+                                if let Some(from) = response.dnd_release_payload::<ProfileDrag>() {
+                                    reorder = Some((from.0.clone(), other.id.clone(), after));
                                 }
                             }
                         }
@@ -1407,10 +1417,8 @@ impl App {
             }
         }
 
-        if let Some((from, to)) = reorder {
-            let profile = self.config.profiles.remove(from);
-            self.config.profiles.insert(to, profile);
-            self.dirty = true;
+        if let Some((from, to, after)) = reorder {
+            self.dirty |= self.config.move_profile(&from, &to, after);
         }
         if let Some(id) = select {
             if self.config.active_profile.as_deref() != Some(id.as_str()) {
@@ -2523,8 +2531,7 @@ impl eframe::App for App {
         self.central(ui);
         self.delete_window(&ctx);
 
-        if self.dirty {
-            self.dirty = false;
+        if self.dirty && self.save_retry_at.is_none_or(|retry| Instant::now() >= retry) {
             self.save();
         }
         ctx.request_repaint_after(Duration::from_millis(300));

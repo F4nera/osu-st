@@ -1,7 +1,7 @@
 use akatsuki_pp::{Beatmap as PpBeatmap, Difficulty};
 use axum::body::Bytes;
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -148,41 +148,45 @@ pub fn parse_osu(text: &str, bytes: &[u8]) -> ParsedBeatmap {
     }
 }
 
-fn collect_osu_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_osu_files(&path, out);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("osu"))
-        {
-            out.push(path);
-        }
-    }
-}
-
 pub async fn import_dir(
     pool: &SqlitePool,
     config: &Config,
     dir: &Path,
 ) -> anyhow::Result<(usize, usize)> {
-    let mut files = Vec::new();
-    collect_osu_files(dir, &mut files);
+    let root = dir.to_owned();
+    let files = tokio::task::spawn_blocking(move || crate::song_index::scan(&root)).await??;
+    let known: HashSet<String> = sqlx::query_scalar("SELECT md5 FROM maps")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    let cached: HashSet<String> = std::fs::read_dir(config.data_dir.join("osu"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.extension().is_some_and(|ext| ext == "osu"))
+                .then(|| path.file_stem()?.to_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    let total = files.len();
+    let files: Vec<_> = files.into_iter()
+        .filter(|(_, checksum)| !known.contains(checksum) || !cached.contains(checksum))
+        .map(|(path, _)| path)
+        .collect();
 
     let mut imported = 0usize;
-    let mut skipped = 0usize;
-    let total = files.len();
-    println!("osu-local-import-progress 0 {total}");
+    let mut skipped = total - files.len();
+    println!("osu-local-import-progress {skipped} {total}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .max(1);
-    let mut completed = 0usize;
+    let mut completed = skipped;
     for batch in files.chunks(workers) {
         // Bound parallel file reads and difficulty calculations; store one map at a time.
         let mut tasks = tokio::task::JoinSet::new();
@@ -223,6 +227,10 @@ pub async fn import_bytes(
 ) -> anyhow::Result<bool> {
     let checksum = format!("{:x}", md5::compute(&bytes));
     if is_indexed(pool, &checksum).await? {
+        let path = osu_file_path(config, &checksum);
+        if !path.is_file() {
+            tokio::task::spawn_blocking(move || write_osu_file(&path, &bytes)).await??;
+        }
         return Ok(false);
     }
     let Some((bytes, parsed)) = tokio::task::spawn_blocking(move || {
@@ -247,24 +255,28 @@ async fn is_indexed(pool: &SqlitePool, checksum: &str) -> anyhow::Result<bool> {
 }
 
 pub async fn ensure_local_map(pool: &SqlitePool, config: &Config, checksum: &str, set_id: i64) {
-    if !config.managed_local
-        || !crate::local_server::valid_checksum(checksum)
-        || is_indexed(pool, checksum).await.unwrap_or(true)
-    {
+    if !config.managed_local || !crate::local_server::valid_checksum(checksum) {
         return;
     }
-    let songs = config.songs_dir.clone();
-    let checksum = checksum.to_owned();
-    let bytes = tokio::task::spawn_blocking(move || {
-        let map = crate::pp::find_installed_map(&songs, set_id, &checksum).ok()?;
-        let bytes = std::fs::read(map.path).ok()?;
-        (format!("{:x}", md5::compute(&bytes)).eq_ignore_ascii_case(&checksum)).then_some(bytes)
-    })
-    .await;
-    if let Ok(Some(bytes)) = bytes {
-        if let Err(error) = import_bytes(pool, config, bytes).await {
-            tracing::warn!(%error, "could not index a selected local map");
+    if !osu_file_path(config, checksum).is_file()
+        || matches!(is_indexed(pool, checksum).await, Ok(false))
+    {
+        let songs = config.songs_dir.clone();
+        let wanted = checksum.to_owned();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let map = crate::pp::find_installed_map(&songs, set_id, &wanted).ok()?;
+            let bytes = std::fs::read(map.path).ok()?;
+            (format!("{:x}", md5::compute(&bytes)).eq_ignore_ascii_case(&wanted)).then_some(bytes)
+        })
+        .await;
+        if let Ok(Some(bytes)) = bytes {
+            if let Err(error) = import_bytes(pool, config, bytes).await {
+                tracing::warn!(%error, "could not index a selected local map");
+            }
         }
+    }
+    if let Err(error) = crate::local_server::retry_map_pp(config, pool, checksum).await {
+        tracing::warn!(%error, %checksum, "could not retry PP recalculation for local map");
     }
 }
 
@@ -309,9 +321,8 @@ async fn store_map(
         &parsed.creator,
         &parsed.version,
     );
-    let osu_dir = config.data_dir.join("osu");
-    std::fs::create_dir_all(&osu_dir)?;
-    std::fs::write(osu_dir.join(format!("{}.osu", parsed.md5)), &bytes)?;
+    let path = osu_file_path(config, &parsed.md5);
+    tokio::task::spawn_blocking(move || write_osu_file(&path, &bytes)).await??;
 
     sqlx::query(
             "INSERT INTO maps (md5, id, set_id, status, akatsuki_id, artist, title, version, creator, filename, \
@@ -439,6 +450,7 @@ pub async fn import_osz_bytes(
 
     let mut inserted = 0usize;
     let mut ineligible_existing = Vec::new();
+    let mut local_beatmaps = Vec::new();
     for (bytes, parsed) in parsed_files {
         let existing: Option<(i64, i64)> =
             sqlx::query_as("SELECT id, frozen FROM maps WHERE md5 = ? LIMIT 1")
@@ -452,7 +464,10 @@ pub async fn import_osz_bytes(
             &parsed.creator,
             &parsed.version,
         );
-        std::fs::write(osu_dir.join(format!("{}.osu", parsed.md5)), &bytes)?;
+        write_osu_file(&osu_dir.join(format!("{}.osu", parsed.md5)), &bytes)?;
+        if config.managed_local {
+            local_beatmaps.push(parsed.md5.clone());
+        }
 
         if let Some((_map_id, frozen)) = existing {
             if frozen == 0 && !config.managed_local {
@@ -518,6 +533,12 @@ pub async fn import_osz_bytes(
     transaction.commit().await?;
     for md5 in ineligible_existing {
         clear_ineligible_score_pp(pool, &md5).await?;
+    }
+    drop(_writer);
+    for checksum in local_beatmaps {
+        if let Err(error) = crate::local_server::retry_map_pp(config, pool, &checksum).await {
+            tracing::warn!(%error, %checksum, "could not retry PP recalculation for downloaded map");
+        }
     }
     Ok(inserted)
 }
@@ -782,6 +803,13 @@ pub fn client_filename(artist: &str, title: &str, creator: &str, version: &str) 
         .chars()
         .filter(|c| !matches!(c, ':' | '\\' | '/' | '*' | '<' | '>' | '?' | '"' | '|'))
         .collect()
+}
+
+fn write_osu_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    st_core::session::write_atomic_bytes(path, bytes)
 }
 
 pub fn osu_file_path(config: &Config, map_md5: &str) -> PathBuf {

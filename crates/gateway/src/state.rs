@@ -13,6 +13,8 @@ pub struct PlayerStatus {
     pub action: Action,
     pub info_text: String,
     pub map_md5: String,
+    pub selected_map: Option<String>,
+    pub leaderboard_mods_view: Option<i64>,
     pub mods: u32,
     pub mode: Mode,
     pub map_id: i32,
@@ -24,10 +26,29 @@ impl Default for PlayerStatus {
             action: Action::Idle,
             info_text: String::new(),
             map_md5: String::new(),
+            selected_map: None,
+            leaderboard_mods_view: None,
             mods: 0,
             mode: Mode::Standard,
             map_id: 0,
         }
+    }
+}
+
+impl PlayerStatus {
+    pub fn local_score_mode(&self) -> i64 {
+        crate::local_server::score_mode(self.mode as i64, self.mods as i64)
+    }
+
+    pub fn has_active_play(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Playing
+                | Action::Multiplaying
+                | Action::Testing
+                | Action::Paused
+                | Action::Submitting
+        )
     }
 }
 
@@ -137,7 +158,6 @@ pub struct AppState {
     pub user_sessions: RwLock<HashMap<i32, String>>,
     /// Cache of successful web authentications: key -> (user_id, expires_at).
     pub auth_cache: RwLock<HashMap<String, (i64, i64)>>,
-    pub local_selected_map: RwLock<Option<String>>,
     /// Unix timestamp of process start, used by the admin API.
     pub started_at: i64,
 }
@@ -150,7 +170,6 @@ impl AppState {
             sessions: RwLock::new(HashMap::new()),
             user_sessions: RwLock::new(HashMap::new()),
             auth_cache: RwLock::new(HashMap::new()),
-            local_selected_map: RwLock::new(None),
             started_at: chrono::Utc::now().timestamp(),
         })
     }
