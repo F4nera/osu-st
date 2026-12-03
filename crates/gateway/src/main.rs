@@ -6,6 +6,7 @@ mod config;
 mod crypto;
 mod db;
 mod local_server;
+mod mirror_health;
 mod models;
 mod osu_api;
 mod osu_api_queue;

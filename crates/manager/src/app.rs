@@ -100,6 +100,8 @@ impl App {
         launch_on_start: bool,
     ) -> Self {
         crate::theme::apply(&cc.egui_ctx);
+        #[cfg(windows)]
+        crate::window_chrome::remove_system_top_border(cc);
         let logo = icon.map(|icon| {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [icon.width as usize, icon.height as usize],
@@ -903,7 +905,7 @@ impl App {
                 self.nav_item(
                     ui,
                     Tab::Servers,
-                    NavIcon::Dot,
+                    NavIcon::Servers,
                     tr(self.lang, "Серверы", "Servers"),
                 );
                 if self
@@ -911,7 +913,7 @@ impl App {
                     .active()
                     .is_some_and(|profile| profile.local.is_some())
                 {
-                    self.nav_item(ui, Tab::LocalServer, NavIcon::Dot, "Local Server");
+                    self.nav_item(ui, Tab::LocalServer, NavIcon::LocalServer, "Local Server");
                 }
                 self.nav_item(ui, Tab::Supporter, NavIcon::Note, "osu!supporter");
                 self.nav_item(
@@ -962,9 +964,8 @@ impl App {
             egui::vec2(18.0, 18.0),
         );
         match icon {
-            NavIcon::Dot => {
-                ui.painter().circle_filled(icon_rect.center(), 3.5, fg);
-            }
+            NavIcon::Servers => paint_servers(ui, icon_rect, fg),
+            NavIcon::LocalServer => paint_local_server(ui, icon_rect, fg),
             NavIcon::Note => paint_note(ui, icon_rect, fg),
             NavIcon::Gear => paint_gear(ui, icon_rect, fg),
         }
@@ -1050,7 +1051,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr(lang, "Профиль сервера", "Server profile")).size(14.0),
                 );
-                egui::ComboBox::from_id_salt("profile_picker")
+                let picker = egui::ComboBox::from_id_salt("profile_picker")
                     .selected_text(selected_name)
                     .width(250.0)
                     .show_ui(ui, |ui| {
@@ -1110,11 +1111,14 @@ impl App {
                             }
                         }
                     });
-                (add, add_local) = add_profile_buttons(
+                let (add_button, local_clicked) = add_profile_buttons(
                     ui,
                     tr(lang, "+ Добавить", "+ Add"),
+                    picker.response.rect.height(),
                     &mut self.local_add_menu_open,
                 );
+                add = add_button.clicked();
+                add_local = local_clicked;
                 if ui.button(tr(lang, "Удалить", "Delete")).clicked() {
                     delete = true;
                 }
@@ -2058,8 +2062,12 @@ impl App {
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
                     form_label(ui, tr(lang, "Зеркало", "Mirror"));
+                    let label = |mirror: MirrorId| match mirror {
+                        MirrorId::Auto => tr(lang, "Авто", "Auto"),
+                        _ => mirror.label(),
+                    };
                     egui::ComboBox::from_id_salt("mirror")
-                        .selected_text(self.config.mirror.selected.label())
+                        .selected_text(label(self.config.mirror.selected))
                         .width(260.0)
                         .show_ui(ui, |ui| {
                             for mirror in MirrorId::ALL {
@@ -2067,7 +2075,7 @@ impl App {
                                     .selectable_value(
                                         &mut self.config.mirror.selected,
                                         mirror,
-                                        mirror.label(),
+                                        label(mirror),
                                     )
                                     .changed()
                                 {
@@ -2264,6 +2272,37 @@ impl App {
                     ui.end_row();
                 });
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(tr(lang, "Лидерборды карт Local", "Local map leaderboards"))
+                    .on_hover_text(tr(
+                        lang,
+                        "Для Vanilla, Relax и Autopilot. Изменение вступит в силу при следующем запуске шлюза.",
+                        "Applies to Vanilla, Relax, and Autopilot the next time the gateway starts.",
+                    ));
+                changed |= ui
+                    .selectable_value(
+                        &mut self.config.local_leaderboard_by_pp,
+                        false,
+                        tr(lang, "По очкам", "By score"),
+                    )
+                    .changed();
+                changed |= ui
+                    .selectable_value(
+                        &mut self.config.local_leaderboard_by_pp,
+                        true,
+                        tr(lang, "По PP за скор", "By PP per score"),
+                    )
+                    .changed();
+            });
+            ui.add_space(6.0);
+            changed |= ui.checkbox(
+                &mut self.config.fc_leaderboard,
+                tr(lang, "Показывать FC в топе по выбранным модам", "Show FC in the selected-mods leaderboard"),
+            ).on_hover_text(tr(
+                lang,
+                "Строка #0 с PP за 100% FC в топе по выбранным модам. Для Vanilla, Relax и Autopilot в любом профиле. Применяется при следующем запуске шлюза.",
+                "Adds a #0 row with PP for a 100% FC in the selected-mods leaderboard. Applies to Vanilla, Relax, and Autopilot on any profile the next time the gateway starts.",
+            )).changed();
             changed |= ui.checkbox(
                 &mut self.config.import_local_replays,
                 tr(lang, "Сохранять Relax и Autopilot в локальные рекорды osu!", "Save Relax and Autopilot to local osu! scores"),
@@ -2526,10 +2565,14 @@ impl eframe::App for App {
         self.refresh();
 
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        crate::window_chrome::title_bar(ui, self.logo.as_ref(), self.lang);
         self.sidebar(ui);
         self.toast_panel(ui);
         self.central(ui);
         self.delete_window(&ctx);
+        #[cfg(windows)]
+        crate::window_chrome::resize_edges(ui);
 
         if self.dirty && self.save_retry_at.is_none_or(|retry| Instant::now() >= retry) {
             self.save();
@@ -2587,7 +2630,12 @@ fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(18.0);
 }
 
-fn add_profile_buttons(ui: &mut egui::Ui, label: &str, open: &mut bool) -> (bool, bool) {
+fn add_profile_buttons(
+    ui: &mut egui::Ui,
+    label: &str,
+    height: f32,
+    open: &mut bool,
+) -> (egui::Response, bool) {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_width = ui
         .painter()
@@ -2596,7 +2644,7 @@ fn add_profile_buttons(ui: &mut egui::Ui, label: &str, open: &mut bool) -> (bool
         .x;
     let size = egui::vec2(
         (text_width + 2.0 * ui.spacing().button_padding.x).ceil(),
-        ui.spacing().interact_size.y,
+        height,
     );
     let (rect, add) = ui.allocate_exact_size(size, egui::Sense::click());
     let local_rect = egui::Rect::from_min_size(rect.left_bottom(), size);
@@ -2637,7 +2685,7 @@ fn add_profile_buttons(ui: &mut egui::Ui, label: &str, open: &mut bool) -> (bool
             *open = false;
         }
     }
-    (add.clicked(), add_local)
+    (add, add_local)
 }
 
 fn paint_add_profile_row(
@@ -2679,6 +2727,7 @@ fn local_add_row_stays_open_across_the_seam_and_creates_a_local_profile() {
     let mut open = false;
     let mut frame = |events| {
         let mut start = egui::Pos2::ZERO;
+        let mut button_height = 0.0;
         let mut action = (false, false);
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -2687,8 +2736,18 @@ fn local_add_row_stays_open_across_the_seam_and_creates_a_local_profile() {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    start = ui.next_widget_position();
-                    action = add_profile_buttons(ui, "+ Add", &mut open);
+                    ui.horizontal(|ui| {
+                        let picker = egui::ComboBox::from_id_salt("profile_picker")
+                            .selected_text("Local")
+                            .show_ui(ui, |_| {});
+                        button_height = picker.response.rect.height();
+                        let (add, local) = add_profile_buttons(ui, "+ Add", button_height, &mut open);
+                        let delete = ui.button("Delete");
+                        assert_eq!(add.rect.height(), button_height);
+                        assert_eq!(add.rect.y_range(), delete.rect.y_range());
+                        start = add.rect.left_top();
+                        action = (add.clicked(), local);
+                    });
                 });
             },
         );
@@ -2696,22 +2755,22 @@ fn local_add_row_stays_open_across_the_seam_and_creates_a_local_profile() {
             .shapes
             .iter()
             .filter_map(|entry| match &entry.shape {
-                egui::Shape::Rect(shape) if shape.rect.height() == 48.0 => {
+                egui::Shape::Rect(shape) if shape.rect.height() == 2.0 * button_height => {
                     Some((shape.rect, entry.clip_rect))
                 }
                 _ => None,
             })
             .collect();
         output.textures_delta.clear();
-        (start, open, action, outlines)
+        (start, open, action, outlines, button_height)
     };
-    let (start, _, _, _) = frame(vec![]);
-    let upper = start + egui::vec2(20.0, 12.0);
-    let lower = start + egui::vec2(20.0, 36.0);
-    let outside = start + egui::vec2(130.0, 36.0);
+    let (start, _, _, _, button_height) = frame(vec![]);
+    let upper = start + egui::vec2(20.0, button_height / 2.0);
+    let lower = upper + egui::vec2(0.0, button_height);
+    let outside = lower + egui::vec2(110.0, 0.0);
     assert!(!frame(vec![egui::Event::PointerMoved(lower)]).1);
     assert!(frame(vec![egui::Event::PointerMoved(upper)]).1);
-    let (_, open, _, outlines) = frame(vec![egui::Event::PointerMoved(lower)]);
+    let (_, open, _, outlines, _) = frame(vec![egui::Event::PointerMoved(lower)]);
     assert!(open);
     let [(upper_outline, upper_clip), (lower_outline, lower_clip)] = outlines.as_slice() else {
         panic!("expected both halves of the shared outline");
@@ -2748,9 +2807,29 @@ fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 
 #[derive(Clone, Copy)]
 enum NavIcon {
-    Dot,
+    Servers,
+    LocalServer,
     Note,
     Gear,
+}
+
+fn paint_servers(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.35, color);
+    for y in [-4.25, 4.25] {
+        let row = egui::Rect::from_center_size(center + egui::vec2(0.0, y), egui::vec2(14.0, 6.0));
+        ui.painter().rect_stroke(row, 2.0, stroke, egui::StrokeKind::Inside);
+        ui.painter().circle_filled(row.left_center() + egui::vec2(3.2, 0.0), 0.85, color);
+    }
+}
+
+fn paint_local_server(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.35, color);
+    let screen = egui::Rect::from_center_size(center - egui::vec2(0.0, 2.0), egui::vec2(14.0, 10.0));
+    ui.painter().rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().vline(center.x, screen.bottom() - 0.5..=center.y + 6.0, stroke);
+    ui.painter().hline(center.x - 4.0..=center.x + 4.0, center.y + 6.0, stroke);
 }
 
 fn paint_note(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {

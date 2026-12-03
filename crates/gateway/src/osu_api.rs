@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
+use crate::mirror_health::{self, Outcome};
 use crate::osu_api_queue::{self as queue, Work};
 
 const API_BASE: &str = "https://osu.ppy.sh/api/v2";
@@ -582,11 +583,21 @@ pub fn open_download(set_id: i64, no_video: bool) -> Result<Vec<u8>> {
         );
     }
     let mut tried = std::collections::HashSet::new();
+    templates.retain(|template| tried.insert(template.clone()));
+    let auto = std::env::var("OSU_DIRECT_MIRROR_AUTO").as_deref() == Ok("1");
+    let key = (set_id, no_video);
+    if auto {
+        templates = mirror_health::state()
+            .lock()
+            .unwrap()
+            .order(templates, key, Instant::now());
+        if templates.is_empty() {
+            bail!("all beatmap mirrors are temporarily unavailable or have no copy of this set");
+        }
+    }
+
     let mut failures = Vec::new();
     for template in templates {
-        if !tried.insert(template.clone()) {
-            continue;
-        }
         let host = mirror_host(&template);
         if !template.starts_with("https://") {
             failures.push(format!("{host}: mirror URL must use HTTPS"));
@@ -604,11 +615,26 @@ pub fn open_download(set_id: i64, no_video: bool) -> Result<Vec<u8>> {
             .replace("{novideo}", video_suffix)
             .replace("{variant}", variant);
         match download_archive(&url) {
-            Ok(bytes) => {
-                tracing::info!(set_id, mirror = %host, bytes = bytes.len(), "beatmapset downloaded from mirror");
-                return Ok(bytes);
+            Ok(download) => {
+                if auto {
+                    // Normalize transfer time to 8 MiB so large archives don't penalize a mirror.
+                    let scale = (8.0 * 1024.0 * 1024.0) / download.bytes.len() as f64;
+                    let time = download.response_wait + download.transfer_time.mul_f64(scale);
+                    mirror_health::state().lock().unwrap().record(
+                        &template, key, Instant::now(), Outcome::Success(time),
+                    );
+                }
+                tracing::info!(set_id, mirror = %host, bytes = download.bytes.len(), "beatmapset downloaded from mirror");
+                return Ok(download.bytes);
             }
             Err(error) => {
+                if auto {
+                    if let Some(outcome) = mirror_failure(&error) {
+                        mirror_health::state().lock().unwrap().record(
+                            &template, key, Instant::now(), outcome,
+                        );
+                    }
+                }
                 let detail = format!("{host}: {error:#}");
                 tracing::warn!(set_id, mirror = %host, error = %error, "beatmap mirror failed; trying next");
                 failures.push(detail);
@@ -619,6 +645,46 @@ pub fn open_download(set_id: i64, no_video: bool) -> Result<Vec<u8>> {
         bail!("no usable beatmap mirrors are configured");
     }
     bail!("all beatmap mirrors failed: {}", failures.join("; "))
+}
+
+#[derive(Debug)]
+struct MirrorHttpStatus {
+    code: u16,
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for MirrorHttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "mirror returned HTTP {}", self.code)
+    }
+}
+
+impl std::error::Error for MirrorHttpStatus {}
+
+fn mirror_failure(error: &anyhow::Error) -> Option<Outcome> {
+    let cooldown = Duration::from_secs(30);
+    if let Some(status) = error.downcast_ref::<MirrorHttpStatus>() {
+        return match status.code {
+            404 | 410 => Some(Outcome::Missing),
+            408 | 429 | 500..=599 => Some(Outcome::Unavailable(
+                status.retry_after.unwrap_or(cooldown).max(Duration::from_secs(1)),
+            )),
+            _ => None,
+        };
+    }
+    if matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::Transport(_)))
+        || error.downcast_ref::<std::io::Error>().is_some()
+    {
+        return Some(Outcome::Unavailable(cooldown));
+    }
+    None
+}
+
+fn mirror_http_error(response: &ureq::Response) -> anyhow::Error {
+    MirrorHttpStatus {
+        code: response.status(),
+        retry_after: retry_after(response),
+    }.into()
 }
 
 fn mirror_host(template: &str) -> String {
@@ -648,7 +714,7 @@ fn mirror_response(url: &str) -> Result<ureq::Response> {
         let response = match result {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) if is_redirect(status) => response,
-            Err(ureq::Error::Status(status, _)) => bail!("mirror returned HTTP {status}"),
+            Err(ureq::Error::Status(_, response)) => return Err(mirror_http_error(&response)),
             Err(error) => return Err(anyhow!(error).context("mirror request failed")),
         };
 
@@ -664,7 +730,7 @@ fn mirror_response(url: &str) -> Result<ureq::Response> {
             continue;
         }
         if !(200..300).contains(&status) {
-            bail!("mirror returned HTTP {status}");
+            return Err(mirror_http_error(&response));
         }
         return Ok(response);
     }
@@ -716,13 +782,16 @@ fn resolve_mirror_redirect(base: &str, location: &str) -> Result<String> {
     Ok(resolved)
 }
 
-fn download_archive(url: &str) -> Result<Vec<u8>> {
-    let response = mirror_response(url)?;
+struct MirrorDownload {
+    bytes: Vec<u8>,
+    response_wait: Duration,
+    transfer_time: Duration,
+}
 
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        bail!("mirror returned HTTP {status}");
-    }
+fn download_archive(url: &str) -> Result<MirrorDownload> {
+    let started = Instant::now();
+    let response = mirror_response(url)?;
+    let response_wait = started.elapsed();
     if response
         .header("Content-Length")
         .and_then(|value| value.parse::<u64>().ok())
@@ -732,11 +801,13 @@ fn download_archive(url: &str) -> Result<Vec<u8>> {
     }
 
     let mut bytes = Vec::new();
+    let transfer_started = Instant::now();
     response
         .into_reader()
         .take(DOWNLOAD_LIMIT + 1)
         .read_to_end(&mut bytes)
         .context("could not read mirror response")?;
+    let transfer_time = transfer_started.elapsed();
     if bytes.len() as u64 > DOWNLOAD_LIMIT {
         bail!("archive exceeds 200 MiB");
     }
@@ -759,7 +830,7 @@ fn download_archive(url: &str) -> Result<Vec<u8>> {
     if !contains_beatmap {
         bail!("archive does not contain any .osu files");
     }
-    Ok(bytes)
+    Ok(MirrorDownload { bytes, response_wait, transfer_time })
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,10 +1140,7 @@ pub fn beatmap_scores(
         mode_name(mode),
         limit.clamp(1, 100)
     );
-    for modifier in mods {
-        url.push_str("&mods[]=");
-        url.push_str(&encode_query(modifier));
-    }
+    append_score_mods(&mut url, mods);
     let response: ScoresResponse = api_get_versioned(&url, work)?;
     Ok(response
         .scores
@@ -1085,12 +1153,14 @@ pub fn user_score(
     beatmap_id: i64,
     user_id: i64,
     mode: i64,
+    mods: &[String],
     work: &Work<'_>,
 ) -> Result<Option<ApiScore>> {
-    let url = format!(
+    let mut url = format!(
         "{API_BASE}/beatmaps/{beatmap_id}/scores/users/{user_id}?mode={}",
         mode_name(mode)
     );
+    append_score_mods(&mut url, mods);
     let Some(response) = api_get_optional_versioned::<UserScoreResponse>(&url, work)? else {
         return Ok(None);
     };
@@ -1099,6 +1169,13 @@ pub fn user_score(
         .ok_or_else(|| anyhow!("osu! API returned an invalid user score"))?;
     score.position = response.position;
     Ok(Some(score))
+}
+
+fn append_score_mods(url: &mut String, mods: &[String]) {
+    for modifier in mods {
+        url.push_str("&mods[]=");
+        url.push_str(&encode_query(modifier));
+    }
 }
 
 pub fn country_ranking(mode: i64, country: &str, page: usize, work: &Work<'_>) -> Result<Vec<i64>> {

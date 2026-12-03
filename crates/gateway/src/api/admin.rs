@@ -128,7 +128,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "osu-local"
         },
         version: env!("CARGO_PKG_VERSION"),
-        gateway_contract: 15,
+        gateway_contract: 19,
         gateway_profile_revision: config.gateway_profile_revision.clone(),
         started_at: state.started_at,
         uptime: now - state.started_at,

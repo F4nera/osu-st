@@ -10,6 +10,7 @@ use sqlx::{QueryBuilder, SqliteConnection, SqlitePool};
 use crate::{api::web, config::Config, osu_api, osu_api_queue::Work, state::AppState};
 
 pub static SCORE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const SCORE_DATA_VERSION: i64 = 5;
 static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 type MapLookupKey = (PathBuf, String, String);
 type MapLookupLocks = HashMap<MapLookupKey, Weak<tokio::sync::Mutex<()>>>;
@@ -144,7 +145,7 @@ async fn recalculate_score(
     }
 }
 
-async fn pick_best_scores(conn: &mut SqliteConnection, checksum: Option<&str>) -> Result<()> {
+async fn pick_best_scores(conn: &mut SqliteConnection, checksum: Option<&str>, mode: Option<i64>) -> Result<()> {
     let mut query = QueryBuilder::new(
         "WITH ranked AS (
             SELECT id, ROW_NUMBER() OVER (
@@ -154,6 +155,9 @@ async fn pick_best_scores(conn: &mut SqliteConnection, checksum: Option<&str>) -
     );
     if let Some(checksum) = checksum {
         query.push(" AND map_md5 = ").push_bind(checksum);
+    }
+    if let Some(mode) = mode {
+        query.push(" AND mode = ").push_bind(mode);
     }
     query.push(
         ") UPDATE scores SET status = CASE WHEN ranked.position = 1 THEN 2 ELSE 1 END
@@ -194,7 +198,7 @@ pub async fn retry_map_pp(config: &Config, pool: &SqlitePool, checksum: &str) ->
         }
     }
     if updated > 0 {
-        pick_best_scores(&mut tx, Some(checksum)).await?;
+        pick_best_scores(&mut tx, Some(checksum), None).await?;
         for (userid, mode) in affected {
             web::store_recomputed_stats(&mut tx, userid, mode, true).await?;
         }
@@ -211,14 +215,23 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await?;
-    if version >= 3 {
+    if version >= SCORE_DATA_VERSION {
+        tx.commit().await?;
+        return Ok(());
+    }
+    if version == 4 {
+        upgrade_ranked_scores(&mut tx).await?;
         tx.commit().await?;
         return Ok(());
     }
 
-    let has_scores: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scores)")
-        .fetch_one(&mut *tx)
-        .await?;
+    let relax_only = version >= 3;
+    let has_scores: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM scores WHERE status IN (1, 2) AND (NOT ? OR mode = 4))",
+    )
+    .bind(relax_only)
+    .fetch_one(&mut *tx)
+    .await?;
     if has_scores {
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%f");
         let backup = config
@@ -243,8 +256,9 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
     }
 
     let scores: Vec<StoredScore> = sqlx::query_as(&format!(
-        "{SCORE_FIELDS} WHERE status IN (1, 2) ORDER BY map_md5, id",
+        "{SCORE_FIELDS} WHERE status IN (1, 2) AND (NOT ? OR mode = 4) ORDER BY map_md5, id",
     ))
+    .bind(relax_only)
     .fetch_all(&mut *tx)
     .await?;
     let mut updated = 0;
@@ -267,18 +281,30 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
         }
     }
 
-    pick_best_scores(&mut tx, None).await?;
-
-    let players: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores")
+    if relax_only {
+        if has_scores {
+            pick_best_scores(&mut tx, None, Some(4)).await?;
+            let players: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT userid FROM scores WHERE mode = 4 AND status IN (1, 2)",
+            )
             .fetch_all(&mut *tx)
             .await?;
-    for (id, mode) in players {
-        web::store_recomputed_stats(&mut tx, id, mode, true).await?;
-    }
-    sqlx::query("PRAGMA user_version = 3")
-        .execute(&mut *tx)
+            for id in players {
+                web::store_recomputed_stats(&mut tx, id, 4, true).await?;
+            }
+        }
+    } else {
+        pick_best_scores(&mut tx, None, None).await?;
+        let players: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id, 0 FROM users UNION SELECT DISTINCT userid, mode FROM scores",
+        )
+        .fetch_all(&mut *tx)
         .await?;
+        for (id, mode) in players {
+            web::store_recomputed_stats(&mut tx, id, mode, true).await?;
+        }
+    }
+    upgrade_ranked_scores(&mut tx).await?;
     tx.commit().await?;
     if has_scores {
         tracing::info!(
@@ -293,6 +319,28 @@ pub async fn prepare_score_modes(config: &Config, pool: &SqlitePool) -> Result<(
             );
         }
     }
+    Ok(())
+}
+
+async fn upgrade_ranked_scores(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "WITH best AS (
+             SELECT s.userid, s.mode, MAX(s.score) AS score
+             FROM scores s JOIN maps m ON m.md5 = s.map_md5
+             WHERE s.status IN (1, 2) AND m.status IN (2, 3)
+             GROUP BY s.userid, s.mode, s.map_md5
+         ), totals AS (
+             SELECT userid, mode, SUM(score) AS score FROM best GROUP BY userid, mode
+         )
+         UPDATE stats SET rscore = COALESCE((
+             SELECT totals.score FROM totals WHERE totals.userid = stats.userid AND totals.mode = stats.mode
+         ), 0)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(&format!("PRAGMA user_version = {SCORE_DATA_VERSION}"))
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -720,7 +768,7 @@ pub async fn summary(config: &Config, mode: i64) -> Result<String> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    let pool = if version < 3 {
+    let pool = if version < SCORE_DATA_VERSION {
         pool.close().await;
         let pool = crate::db::connect(config).await?;
         prepare_score_modes(config, &pool).await?;

@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "osu-st"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2268,6 +2268,7 @@ dependencies = [
  "serde",
  "serde_json",
  "st-core",
+ "winit",
 ]
 
 [[package]]

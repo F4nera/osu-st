@@ -45,6 +45,17 @@ pub fn hide_console(_command: &mut std::process::Command) {}
 /// Checks both processes because stable can hand off to the updater and relaunch.
 #[cfg(windows)]
 pub fn game_or_updater_running() -> std::io::Result<bool> {
+    game_process_running(true)
+}
+
+/// Imports must target an open game, even if an updater is running separately.
+#[cfg(windows)]
+pub fn game_client_running() -> std::io::Result<bool> {
+    game_process_running(false)
+}
+
+#[cfg(windows)]
+fn game_process_running(include_updater: bool) -> std::io::Result<bool> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -74,7 +85,8 @@ pub fn game_or_updater_running() -> std::io::Result<bool> {
                 .position(|unit| *unit == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case("osu!.exe") || name.eq_ignore_ascii_case("osu!updater.exe")
+            if name.eq_ignore_ascii_case("osu!.exe")
+                || (include_updater && name.eq_ignore_ascii_case("osu!updater.exe"))
             {
                 break Ok(true);
             }
@@ -87,5 +99,10 @@ pub fn game_or_updater_running() -> std::io::Result<bool> {
 
 #[cfg(not(windows))]
 pub fn game_or_updater_running() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+pub fn game_client_running() -> std::io::Result<bool> {
     Ok(false)
 }

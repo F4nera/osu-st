@@ -260,7 +260,7 @@ fn probe(set_id: u32) -> Vec<String> {
     std::thread::scope(|scope| {
         let workers: Vec<_> = MirrorId::ALL
             .into_iter()
-            .filter(|mirror| *mirror != MirrorId::Custom)
+            .filter(|mirror| !mirror.template().is_empty())
             .map(|mirror| {
                 scope.spawn(move || {
                     let url = expand(mirror.template(), set_id, false);

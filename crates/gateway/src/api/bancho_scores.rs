@@ -40,8 +40,8 @@ static SCORE_CACHE: OnceLock<Mutex<ScoreCache>> = OnceLock::new();
 static FRIENDS: OnceLock<Mutex<FriendsCache>> = OnceLock::new();
 static USERS: OnceLock<Mutex<UserCache>> = OnceLock::new();
 
-type Cache<K, V> = Mutex<HashMap<K, (Instant, V)>>;
-type PlayerScoreKey = (i64, i64, i64);
+pub(super) type Cache<K, V> = Mutex<HashMap<K, (Instant, V)>>;
+type PlayerScoreKey = (i64, i64, i64, Option<i64>);
 type MapKey = (String, i64);
 static PLAYER_SCORES: OnceLock<Cache<PlayerScoreKey, Option<ApiScore>>> = OnceLock::new();
 static MAPS: OnceLock<Cache<MapKey, ApiBeatmap>> = OnceLock::new();
@@ -110,7 +110,7 @@ fn map_key(checksum: &str, fallback_id: i64) -> MapKey {
     (checksum, id)
 }
 
-fn cache_get<K: Eq + Hash, V: Clone>(cache: &Cache<K, V>, key: &K) -> Option<V> {
+pub(super) fn cache_get<K: Eq + Hash, V: Clone>(cache: &Cache<K, V>, key: &K) -> Option<V> {
     let mut cache = cache.lock().unwrap();
     let (until, value) = cache.get(key)?;
     if Instant::now() < *until {
@@ -120,7 +120,7 @@ fn cache_get<K: Eq + Hash, V: Clone>(cache: &Cache<K, V>, key: &K) -> Option<V> 
     None
 }
 
-fn cache_put<K: Eq + Hash, V>(cache: &Cache<K, V>, key: K, value: V, ttl: Duration) {
+pub(super) fn cache_put<K: Eq + Hash, V>(cache: &Cache<K, V>, key: K, value: V, ttl: Duration) {
     let mut cache = cache.lock().unwrap();
     let now = Instant::now();
     if cache.len() >= CACHE_CAPACITY {
@@ -175,18 +175,23 @@ static LAST_LEADERBOARD_MAP: OnceLock<Mutex<HashMap<String, SelectedMap>>> = Onc
 /// Keep its latest map and mod selection for the local !pp chat command.
 pub fn remember_selected_map(domain: &str, query: &str) {
     let params = parse_query(query);
+    if let Some(map) = selected_map_from_query(&params) {
+        if let Ok(mut selected) = LAST_LEADERBOARD_MAP.get_or_init(Mutex::default).lock() {
+            selected.insert(domain.to_ascii_lowercase(), map);
+        }
+    }
+}
+
+pub(super) fn selected_map_from_query(params: &HashMap<String, String>) -> Option<SelectedMap> {
     let set_id = params
         .get("i")
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or_default();
-    let Some(checksum) = params
+    let checksum = params
         .get("c")
         .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    else {
-        return;
-    };
-    let map = SelectedMap {
+        .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    Some(SelectedMap {
         set_id,
         checksum,
         mods: params
@@ -197,10 +202,7 @@ pub fn remember_selected_map(domain: &str, query: &str) {
             .get("m")
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|mode| (0..=3).contains(mode)),
-    };
-    if let Ok(mut selected) = LAST_LEADERBOARD_MAP.get_or_init(Mutex::default).lock() {
-        selected.insert(domain.to_ascii_lowercase(), map);
-    }
+    })
 }
 
 pub fn selected_map(domain: &str) -> Option<SelectedMap> {
@@ -600,15 +602,17 @@ fn player_score(
     beatmap: i64,
     player: i64,
     mode: i64,
+    mods: Option<i64>,
     work: &Work<'_>,
 ) -> anyhow::Result<Option<ApiScore>> {
-    let key = (beatmap, player, mode);
+    let key = (beatmap, player, mode, mods);
     let cache = PLAYER_SCORES.get_or_init(Mutex::default);
     if let Some(score) = cache_get(cache, &key) {
         work.record_score_hit(score.is_some());
         return Ok(score);
     }
-    let score = osu_api::user_score(beatmap, player, mode, work)?;
+    let filter = mods.map(leaderboard_mods).unwrap_or_default();
+    let score = osu_api::user_score(beatmap, player, mode, &filter, work)?;
     let ttl = if score.is_some() {
         PLAYER_SCORE_TTL
     } else {
@@ -616,6 +620,14 @@ fn player_score(
     };
     cache_put(cache, key, score.clone(), ttl);
     Ok(score)
+}
+
+fn leaderboard_mods(mask: i64) -> Vec<String> {
+    let mut mods = osu_api::mods_from_mask(mask);
+    if mods.is_empty() {
+        mods.push("NM".to_owned());
+    }
+    mods
 }
 
 fn build(
@@ -634,10 +646,7 @@ fn build(
     let user = user_info(username, mode, work)?;
     let mut rows = match leaderboard {
         2 => {
-            let mut selected = osu_api::mods_from_mask(mods);
-            if selected.is_empty() {
-                selected.push("NM".to_string());
-            }
+            let selected = leaderboard_mods(mods);
             let scores = osu_api::beatmap_scores(map.id, mode, &selected, 50, work)
                 .map_err(|error| error.to_string())?;
             Rows {
@@ -667,13 +676,22 @@ fn build(
         4 => country_scores(&map, mode, &user, work)?,
         _ => return Err("unsupported leaderboard".into()),
     };
+    rows.scores.sort_by(|left, right| {
+        right.score.cmp(&left.score).then_with(|| right.pp.total_cmp(&left.pp))
+    });
+    let listed_personal = rows.scores.iter().enumerate().find(|(_, score)| score.user_id == user.id);
     let personal = if leaderboard == 3 {
         rows.scores
             .iter()
             .find(|score| score.user_id == user.id)
             .cloned()
+    } else if let Some((index, score)) = listed_personal.filter(|_| leaderboard == 2) {
+        let mut score = score.clone();
+        score.position = Some(index as i64 + 1);
+        Some(score)
     } else {
-        match player_score(map.id, user.id, mode, work) {
+        let mods = (leaderboard == 2).then_some(mods);
+        match player_score(map.id, user.id, mode, mods, work) {
             Ok(score) => score,
             Err(error) => {
                 tracing::debug!(%error, "personal leaderboard score unavailable");
@@ -685,12 +703,6 @@ fn build(
     if rows.scores.is_empty() && personal.is_none() && !rows.complete {
         return Err("no leaderboard data could be loaded".into());
     }
-    rows.scores.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.pp.total_cmp(&left.pp))
-    });
     rows.scores.truncate(50);
     Ok((render(&map, &rows.scores, personal.as_ref()), rows.complete))
 }
@@ -760,7 +772,7 @@ fn parallel_user_scores(beatmap_id: i64, mode: i64, ids: &[i64], work: &Work<'_>
                     let Some(&id) = ids.get(index) else {
                         break;
                     };
-                    match player_score(beatmap_id, id, mode, work) {
+                    match player_score(beatmap_id, id, mode, None, work) {
                         Ok(Some(score)) => results.lock().unwrap().push(score),
                         Ok(None) => {}
                         Err(_) => {

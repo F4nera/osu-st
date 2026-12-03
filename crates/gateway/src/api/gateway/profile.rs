@@ -57,13 +57,24 @@ pub(super) fn effective(profile: &GatewayProfile, user: Option<i32>) -> GatewayP
 }
 
 fn parse_local(argument: &str) -> Result<LocalValues, &'static str> {
+    const USAGE: &str = "Использование: !local rank=1 pp=10000 acc=100 nick=Имя";
+    let separator = |character: char| character.is_whitespace() || character == ',';
     let mut result = LocalValues::default();
-    for part in argument.split(',') {
-        let Some((key, value)) = part.split_once('=') else {
-            return Err("Использование: !local rank=1, pp=10000, acc=100, nick=Имя");
-        };
+    let mut remaining = argument.trim();
+    if remaining.is_empty() {
+        return Err(USAGE);
+    }
+    while !remaining.is_empty() {
+        let (key, tail) = remaining.split_once('=').ok_or(USAGE)?;
+        // A space starts a new field only when it precedes the next assignment.
+        // Spaces inside a nickname are part of its value.
+        let boundary = tail.split_once('=')
+            .and_then(|(before, _)| before.trim_end().rfind(separator))
+            .unwrap_or(tail.len());
+        let (value, rest) = tail.split_at(boundary);
+        remaining = rest.trim_start_matches(separator);
         let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
+        let value = value.trim().trim_end_matches(separator);
         let value = if key == "acc" {
             value.strip_suffix('%').unwrap_or(value).trim()
         } else {
@@ -423,7 +434,7 @@ mod tests {
         let reply = local_command(
             &profile,
             Some(user),
-            "rank=1, pp = 10000, acc = 100%, nick=Alias",
+            "rank=1 nick=Local Alias pp = 10000 acc = 100%",
             &mut forwarded,
         );
         assert!(forwarded.is_empty());
@@ -435,9 +446,13 @@ mod tests {
         assert_eq!(f32::from_le_bytes(stats[24..28].try_into().unwrap()), 1.0);
         assert_eq!(i32::from_le_bytes(stats[40..44].try_into().unwrap()), 1);
         assert_eq!(u16::from_le_bytes(stats[44..46].try_into().unwrap()), 10000);
-        assert_eq!(effective(&profile, Some(user)).local_nickname, "Alias");
+        assert_eq!(effective(&profile, Some(user)).local_nickname, "Local Alias");
         assert!(effective(&profile, Some(user + 1)).local_pp.is_empty());
         assert!(parse_local("rank=5, acc=101").is_err());
+        let legacy = parse_local("rank=5, acc = 97%, nick=Old Alias").unwrap();
+        assert_eq!(legacy.accuracy.as_deref(), Some("97"));
+        assert_eq!(legacy.nickname.as_deref(), Some("Old Alias"));
+        assert!(parse_local("rank=1 rank=2").is_err());
     }
 
     #[test]

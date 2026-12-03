@@ -19,9 +19,11 @@ use axum::Router;
 use tower::ServiceExt;
 
 mod chat;
+mod fc_leaderboard;
 mod managed;
 mod mirror;
 mod profile;
+mod trainer;
 mod update_diagnostics;
 mod wire;
 
@@ -42,7 +44,19 @@ pub async fn prepare_initial_profile() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn dispatch(request: Request, remote: Router) -> Response {
+pub async fn dispatch(mut request: Request, remote: Router) -> Response {
+    if let Some((songs, map)) = fc_leaderboard::selected_map(&request) {
+        request.headers_mut().insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let response = dispatch_profile(request, remote).await;
+        return fc_leaderboard::add_full_combo(response, songs, map).await;
+    }
+    dispatch_profile(request, remote).await
+}
+
+async fn dispatch_profile(request: Request, remote: Router) -> Response {
     let route = managed::route();
     if let Some((index, switched)) = route {
         if profiles()
@@ -208,9 +222,11 @@ async fn local_bancho(
         login_body
     } else {
         let (mut forwarded, commands) = chat::process_local_messages(&body, profile);
+        replies.extend(trainer::take_reply(profile_key(profile)));
         for command in commands {
             replies.extend(match command {
                 chat::Command::Pp(command) => pp_chat_packet(profile_key(profile), command).await,
+                chat::Command::Train(argument) => trainer::start(profile_key(profile), &argument),
                 chat::Command::Profile(name) => managed::switch(&name, &parts.headers).await,
                 chat::Command::Local(argument) => profile::local_command(
                     profile,
@@ -1010,10 +1026,11 @@ pub async fn forward(request: Request) -> Response {
         let key = profile_key(&profile);
         mirror::observe_client(key, &body);
         let (mut forwarded, commands) = chat::process_client_messages(&body, &profile);
-        let mut replies = Vec::new();
+        let mut replies = trainer::take_reply(key);
         for command in commands {
             replies.extend(match command {
                 chat::Command::Pp(command) => pp_chat_packet(profile_key(&profile), command).await,
+                chat::Command::Train(argument) => trainer::start(key, &argument),
                 chat::Command::Profile(name) => managed::switch(&name, &headers).await,
                 chat::Command::Local(argument) => {
                     profile::local_command(&profile, current_user_id(&profile), &argument, &mut forwarded)
@@ -1060,7 +1077,11 @@ pub async fn forward(request: Request) -> Response {
                 return Ok::<_, String>((StatusCode::OK, headers, Body::from(reply.clone())));
             }
         }
-        let plain_response = service == "bancho" || friends_request || pp_reply.is_some();
+        let plain_response = service == "bancho"
+            || friends_request
+            || pp_reply.is_some()
+            || (scores_request
+                && headers.get(header::ACCEPT_ENCODING).is_some_and(|value| value == "identity"));
         let mut outgoing = agent().request(method.as_str(), &url);
         for (name, value) in &headers {
             if is_hop_by_hop(name)

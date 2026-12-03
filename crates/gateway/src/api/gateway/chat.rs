@@ -22,6 +22,7 @@ pub(super) const CHANNEL: &str = "#osu!ST";
 
 pub(super) enum Command {
     Pp(PpCommand),
+    Train(String),
     Profile(String),
     Mirror(MirrorCommand),
     Local(String),
@@ -192,6 +193,8 @@ fn transform_messages(
                         parse_pp_options(text)
                     };
                     Command::Pp(PpCommand { options, with })
+                } else if keyword.eq_ignore_ascii_case("!train") || keyword.eq_ignore_ascii_case("!trainer") {
+                    Command::Train(argument.trim().to_owned())
                 } else if keyword.eq_ignore_ascii_case("!profile") {
                     Command::Profile(argument.trim().to_owned())
                 } else if keyword.eq_ignore_ascii_case("!local") {
@@ -466,8 +469,9 @@ pub(super) fn help_packets() -> Vec<u8> {
         "!profile Имя — переключить серверный профиль. Например, !profile Akatsuki",
         "!pp — рассчитать PP выбранной карты в No Mod. Можно указать моды и точность, например !pp 98 HDDT",
         "!with Моды — пересчитать PP последней карты из !pp с другими модами. Например, !with HDDT",
+        "!train — создать тренировочную карту. Например, !train rate=1.2 ar=9.5 od=8 или !train bpm=220 cs=4 nospinners.",
         "!mirror — отправить в чат текущей комнаты до четырёх ссылок на зеркала. Можно указать ID набора, например !mirror 332532",
-        "!local — изменить ранг, PP, точность или ник, видимые только тебе. Например, !local rank=1, pp=10000, acc=100, nick=Имя",
+        "!local — изменить ранг, PP, точность или ник, видимые только тебе. Например, !local rank=1 pp=10000 acc=100 nick=Имя",
     ]
     .into_iter()
     .flat_map(chat_packet)
@@ -632,7 +636,7 @@ mod tests {
             .collect();
         assert_eq!(
             commands,
-            ["!help", "!profile", "!pp", "!with", "!mirror", "!local"]
+            ["!help", "!profile", "!pp", "!with", "!train", "!mirror", "!local"]
         );
     }
 

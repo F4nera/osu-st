@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bancho_protocol::structures::{Action, Country, Mode, Privileges};
 use sqlx::SqlitePool;
@@ -18,6 +18,15 @@ pub struct PlayerStatus {
     pub mods: u32,
     pub mode: Mode,
     pub map_id: i32,
+    completed_submission: Option<CompletedSubmission>,
+}
+
+#[derive(Debug, Clone)]
+struct CompletedSubmission {
+    map_md5: String,
+    mode: i64,
+    next_action: Action,
+    received_at: Instant,
 }
 
 impl Default for PlayerStatus {
@@ -31,6 +40,7 @@ impl Default for PlayerStatus {
             mods: 0,
             mode: Mode::Standard,
             map_id: 0,
+            completed_submission: None,
         }
     }
 }
@@ -49,6 +59,80 @@ impl PlayerStatus {
                 | Action::Paused
                 | Action::Submitting
         )
+    }
+
+    pub fn record_local_submission(&mut self, map_md5: &str, mode: i64, passed: bool) {
+        self.completed_submission = Some(CompletedSubmission {
+            map_md5: map_md5.to_owned(),
+            mode,
+            next_action: if passed {
+                Action::Ranking
+            } else {
+                Action::Idle
+            },
+            received_at: Instant::now(),
+        });
+        self.finish_local_submission();
+    }
+
+    pub fn local_action_changed(&mut self) {
+        if matches!(
+            self.action,
+            Action::Playing | Action::Multiplaying | Action::Testing
+        ) {
+            self.completed_submission = None;
+        } else {
+            self.finish_local_submission();
+        }
+    }
+
+    fn finish_local_submission(&mut self) {
+        let Some(completed) = &self.completed_submission else {
+            return;
+        };
+        if completed.received_at.elapsed() > Duration::from_secs(30) {
+            self.completed_submission = None;
+            return;
+        }
+        if self.action == Action::Submitting
+            && self.local_score_mode() == completed.mode
+            && (self.map_md5.is_empty() || self.map_md5.eq_ignore_ascii_case(&completed.map_md5))
+        {
+            self.action = completed.next_action;
+            self.info_text.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_submitting_action_resolves_only_for_the_completed_play() {
+        let mut status = PlayerStatus {
+            action: Action::Playing,
+            map_md5: "finished".to_owned(),
+            mods: 1 << 7,
+            ..Default::default()
+        };
+        status.record_local_submission("finished", 4, true);
+        assert_eq!(status.action, Action::Playing);
+        status.action = Action::Submitting;
+        status.info_text = "Submission complete!".to_owned();
+        status.local_action_changed();
+        assert_eq!(status.action, Action::Ranking);
+        assert!(status.info_text.is_empty());
+
+        status.action = Action::Playing;
+        status.local_action_changed();
+        status.action = Action::Submitting;
+        status.local_action_changed();
+        assert_eq!(status.action, Action::Submitting);
+        status.record_local_submission("another-map", 4, false);
+        assert_eq!(status.action, Action::Submitting);
+        status.record_local_submission("finished", 4, false);
+        assert_eq!(status.action, Action::Idle);
     }
 }
 

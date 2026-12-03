@@ -168,21 +168,16 @@ pub(super) async fn publish_completed_score(
     user_id: i32,
     map_md5: &str,
     mode: i64,
+    passed: bool,
     stats: &UserStats,
 ) {
     let Some(session) = state.session_by_user(user_id).await else {
         return;
     };
     let mut status = session.status.lock().await;
+    status.record_local_submission(map_md5, mode, passed);
     if status.local_score_mode() != mode {
         return;
-    }
-    // An older HTTP submission must not reset the status of the next play.
-    if status.action == Action::Submitting
-        && (status.map_md5.is_empty() || status.map_md5.eq_ignore_ascii_case(map_md5))
-    {
-        status.action = Action::Ranking;
-        status.info_text.clear();
     }
     session
         .enqueue(&packets::stats_for_status(&session, &status, stats))
@@ -449,6 +444,8 @@ async fn handle_packet(
             if let Ok(packet) = ChangeAction::read_from(&mut reader) {
                 let mut status = session.status.lock().await;
                 let previous_mode = status.local_score_mode();
+                let refresh_submission = matches!(status.action, Action::Submitting | Action::Ranking)
+                    || packet.action.action == Action::Submitting;
                 status.action = packet.action.action;
                 status.info_text = packet.action.info_text.to_string();
                 let checksum = packet.action.beatmap_md5;
@@ -467,13 +464,16 @@ async fn handle_packet(
                 status.mods = packet.action.mods.bits();
                 status.mode = packet.action.mode;
                 status.map_id = packet.action.beatmap_id;
+                if state.config.managed_local {
+                    status.local_action_changed();
+                }
                 let mode = status.local_score_mode();
                 if mode != previous_mode {
                     status.leaderboard_mods_view = None;
                 }
                 drop(status);
 
-                if state.config.managed_local && mode != previous_mode {
+                if state.config.managed_local && (mode != previous_mode || refresh_submission) {
                     publish_selected_stats(state, session, mode).await;
                 }
                 let panel = panel(&state, session).await;

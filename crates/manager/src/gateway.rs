@@ -73,6 +73,7 @@ fn prepare_tls(data: &Path, ca: &cert::CertPaths) -> Result<()> {
 
 fn mirror_template(config: &AppConfig) -> &str {
     match config.mirror.selected {
+        MirrorId::Auto => MirrorId::OsuDirect.template(),
         MirrorId::Hinamizawa => "https://mirror.hinamizawa.ai/api/v1/hinai/d/{id}{novideo}",
         MirrorId::Catboy => "https://catboy.best/d/{id}",
         _ => config.mirror.selected_template().trim(),
@@ -199,12 +200,21 @@ fn spawn_on_port(
         .env("TLS_ENABLED", "1")
         .env("GATEWAY_MODE", "1")
         .env("OSU_ST_LOCAL", "0")
+        .env("OSU_ST_FC_LEADERBOARD", if config.fc_leaderboard { "1" } else { "0" })
+        .env(
+            "OSU_ST_LOCAL_LEADERBOARD_BY_PP",
+            if config.local_leaderboard_by_pp { "1" } else { "0" },
+        )
         .env("GATEWAY_PROFILES", serde_json::to_string(&profiles)?)
         .env("OSU_ST_MANAGED", "1")
         .env("GATEWAY_PROFILE_REVISION", &revision)
         .env("ADMIN_TOKEN", &revision)
         .env("OSU_AUTO_EXIT", if auto_exit { "1" } else { "0" })
         .env("OSU_GAME_EXE", "osu!.exe")
+        .env(
+            "OSU_ST_TRAINER_GAME_DIR",
+            config.game_dir().unwrap_or_default(),
+        )
         .env(
             "OSU_ST_REPLAY_GAME_DIR",
             if auto_exit && config.import_local_replays {
@@ -218,6 +228,10 @@ fn spawn_on_port(
         .env("OSU_API_CLIENT_ID", config.direct.client_id.trim())
         .env("OSU_API_CLIENT_SECRET", config.direct.client_secret.trim())
         .env("OSU_DIRECT_MIRROR", mirror_template(config))
+        .env(
+            "OSU_DIRECT_MIRROR_AUTO",
+            if config.mirror.selected == MirrorId::Auto { "1" } else { "0" },
+        )
         .env(
             "OSU_DIRECT_MIRROR_FALLBACKS",
             concat!(
@@ -285,7 +299,7 @@ fn spawn_on_port(
         {
             if let Ok(status) = response.json::<GatewayStatus>() {
                 if status.name == "osu-direct-gateway"
-                    && status.gateway_contract == 15
+                    && status.gateway_contract == 19
                     && status.gateway_profile_revision == revision
                 {
                     return Ok((gateway, rx));

@@ -45,6 +45,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub import_local_replays: bool,
     #[serde(default)]
+    pub local_leaderboard_by_pp: bool,
+    #[serde(default)]
+    pub fc_leaderboard: bool,
+    #[serde(default)]
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unmatched_sessions: BTreeMap<String, SessionSnapshot>,
@@ -71,6 +75,8 @@ impl Default for AppConfig {
             game_path: None,
             songs_path: None,
             import_local_replays: false,
+            local_leaderboard_by_pp: false,
+            fc_leaderboard: false,
             active_profile: Some(profile.id.clone()),
             gateway_login_owners: BTreeMap::new(),
             profiles: vec![profile],

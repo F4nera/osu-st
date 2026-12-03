@@ -7,6 +7,8 @@ mod gateway;
 mod local_server;
 mod theme;
 mod update_restart;
+#[cfg(windows)]
+mod window_chrome;
 
 use std::io::Write;
 
@@ -69,7 +71,8 @@ fn main() -> eframe::Result<()> {
             let mut viewport = egui::ViewportBuilder::default()
                 .with_inner_size([980.0, 730.0])
                 .with_min_inner_size([900.0, 640.0])
-                .with_title("osu! Server Tweaks");
+                .with_title(WINDOW_TITLE)
+                .with_decorations(!cfg!(windows));
             if let Some(icon) = &icon {
                 viewport = viewport.with_icon(std::sync::Arc::new(icon.clone()));
             }
@@ -79,7 +82,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "osu! Server Tweaks",
+        WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::App::new(
@@ -92,6 +95,8 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+
+const WINDOW_TITLE: &str = "osu! Server Tweaks";
 
 fn load_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/app.ico");

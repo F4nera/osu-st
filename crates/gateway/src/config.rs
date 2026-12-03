@@ -85,6 +85,7 @@ pub struct Config {
     /// Forward ordinary Bancho/web traffic to osu! while serving Direct locally.
     pub gateway_mode: bool,
     pub managed_local: bool,
+    pub local_leaderboard_by_pp: bool,
     pub local_supporter: bool,
     pub local_status_source: String,
     pub replay_game_dir: Option<PathBuf>,
@@ -106,6 +107,18 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 impl Config {
+    pub fn leaderboard_uses_score(&self, mode: i64) -> bool {
+        self.has_configurable_local_leaderboard(mode) && !self.local_leaderboard_by_pp
+    }
+
+    pub fn leaderboard_displays_pp(&self, mode: i64) -> bool {
+        self.has_configurable_local_leaderboard(mode) && self.local_leaderboard_by_pp
+    }
+
+    fn has_configurable_local_leaderboard(&self, mode: i64) -> bool {
+        self.managed_local && matches!(mode, 0 | 4 | 8)
+    }
+
     pub fn from_env() -> Self {
         let data_dir = env::var_os("DATA_DIR")
             .map(PathBuf::from)
@@ -167,6 +180,7 @@ impl Config {
             tls_domain,
             gateway_mode: env_or("GATEWAY_MODE", "0") == "1",
             managed_local: env_or("OSU_ST_LOCAL", "0") == "1",
+            local_leaderboard_by_pp: env_or("OSU_ST_LOCAL_LEADERBOARD_BY_PP", "0") == "1",
             local_supporter: true,
             local_status_source: env_or("OSU_LOCAL_STATUS_SOURCE", ""),
             replay_game_dir: env::var_os("OSU_ST_REPLAY_GAME_DIR")

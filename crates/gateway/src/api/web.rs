@@ -640,6 +640,7 @@ struct LeaderRow {
     pub userid: i64,
     pub username: String,
     pub score: i64,
+    pub pp: f64,
     pub max_combo: i64,
     pub n300: i64,
     pub n100: i64,
@@ -655,12 +656,18 @@ struct LeaderRow {
     pub position: i64,
 }
 
-fn score_listing(row: &LeaderRow) -> String {
+fn score_listing(row: &LeaderRow, display_pp: bool) -> String {
+    // osu!stable reads the leaderboard value as an integer from the score field.
+    let value = if display_pp {
+        row.pp.round() as i64
+    } else {
+        row.score
+    };
     format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         row.id,
         row.username,
-        row.score,
+        value,
         row.max_combo,
         row.n50,
         row.n100,
@@ -677,19 +684,38 @@ fn score_listing(row: &LeaderRow) -> String {
     )
 }
 
-async fn map_rank(pool: &SqlitePool, map_md5: &str, mode: i64, pp: f64, score: i64) -> i64 {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) + 1 FROM scores WHERE map_md5 = ? AND mode = ? AND status = 2 \
-         AND (pp > ? OR (pp = ? AND score > ?))",
-    )
-    .bind(map_md5)
-    .bind(mode)
-    .bind(pp)
-    .bind(pp)
-    .bind(score)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(1)
+async fn map_rank(
+    pool: &SqlitePool,
+    map_md5: &str,
+    mode: i64,
+    user_id: i64,
+    by_score: bool,
+) -> Option<i64> {
+    let query = if by_score {
+        "WITH best AS (
+             SELECT score FROM scores WHERE map_md5 = ?1 AND mode = ?2 AND userid = ?3
+             AND status IN (1, 2) ORDER BY score DESC, id LIMIT 1
+         )
+         SELECT (SELECT COUNT(DISTINCT userid) + 1 FROM scores
+                 WHERE map_md5 = ?1 AND mode = ?2 AND status IN (1, 2)
+                 AND score > best.score) FROM best"
+    } else {
+        "WITH best AS (
+             SELECT pp, score FROM scores WHERE map_md5 = ?1 AND mode = ?2 AND userid = ?3
+             AND status = 2 ORDER BY pp DESC, score DESC, id LIMIT 1
+         )
+         SELECT (SELECT COUNT(DISTINCT userid) + 1 FROM scores
+                 WHERE map_md5 = ?1 AND mode = ?2 AND status = 2
+                 AND (pp > best.pp OR (pp = best.pp AND score > best.score))) FROM best"
+    };
+    sqlx::query_scalar(query)
+        .bind(map_md5)
+        .bind(mode)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub async fn get_scores(
@@ -764,14 +790,23 @@ pub async fn get_scores(
             }
         }
     }
-    let rows =
-        match leaderboard_rows(&state.pool, &map.md5, mode, &user, leaderboard_type, mods).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "could not load local map leaderboard");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        };
+    let rows = match leaderboard_rows(
+        &state.pool,
+        &map.md5,
+        mode,
+        &user,
+        leaderboard_type,
+        mods,
+        state.config.leaderboard_uses_score(mode),
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "could not load local map leaderboard");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     let visible = |row: &&LeaderRow| {
         if leaderboard_type == 0 {
             row.userid == user.id
@@ -802,14 +837,15 @@ pub async fn get_scores(
         ),
     ];
 
+    let display_pp = state.config.leaderboard_displays_pp(mode);
     if let Some(best) = rows.iter().find(|row| row.userid == user.id) {
-        lines.push(score_listing(best));
+        lines.push(score_listing(best, display_pp));
     } else {
         lines.push(String::new());
     }
 
     for row in rows.iter().filter(visible) {
-        lines.push(score_listing(row));
+        lines.push(score_listing(row, display_pp));
     }
     text(lines.join("\n"))
 }
@@ -821,21 +857,30 @@ async fn leaderboard_rows(
     user: &User,
     view: i64,
     mods: i64,
+    by_score: bool,
 ) -> Result<Vec<LeaderRow>, sqlx::Error> {
+    let order = if by_score {
+        "score DESC"
+    } else {
+        "pp DESC, score DESC"
+    };
     let mut qb = QueryBuilder::new(
         "WITH candidates AS (
            SELECT s.id, s.userid, u.username, s.score, s.pp, s.max_combo, s.n300, s.n100, s.n50,
                   s.nmiss, s.ngeki, s.nkatu, s.mods, s.perfect, s.submitted_at,
-                  ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY s.pp DESC, s.score DESC, s.id) AS best
-           FROM scores s JOIN users u ON u.id = s.userid
-           WHERE s.map_md5 = ",
+                  ROW_NUMBER() OVER (PARTITION BY s.userid ORDER BY ",
     );
-    qb.push_bind(checksum)
+    qb.push(order)
+        .push(", s.id) AS best FROM scores s JOIN users u ON u.id = s.userid WHERE s.map_md5 = ")
+        .push_bind(checksum)
         .push(" AND s.mode = ")
         .push_bind(mode);
     if view == 2 {
         qb.push(" AND s.status IN (1, 2) AND s.mods = ")
             .push_bind(mods);
+    } else if by_score {
+        // Status 2 marks the PP best. A higher raw score can have status 1.
+        qb.push(" AND s.status IN (1, 2)");
     } else {
         qb.push(" AND s.status = 2");
     }
@@ -857,9 +902,12 @@ async fn leaderboard_rows(
     qb.push(
         "), ranked AS (
         SELECT candidates.*,
-               RANK() OVER (ORDER BY pp DESC, score DESC) AS rank,
-               ROW_NUMBER() OVER (ORDER BY pp DESC, score DESC, id) AS position
-        FROM candidates WHERE best = 1
+               RANK() OVER (ORDER BY ",
+    )
+    .push(order)
+    .push(") AS rank, ROW_NUMBER() OVER (ORDER BY ")
+    .push(order)
+    .push(", id) AS position FROM candidates WHERE best = 1
         )
         SELECT ranked.*, EXISTS(SELECT 1 FROM replays r WHERE r.score_id = ranked.id) AS has_replay
         FROM ranked WHERE ",
@@ -871,6 +919,94 @@ async fn leaderboard_rows(
         .push_bind(user.id)
         .push(" ORDER BY position");
     qb.build_query_as::<LeaderRow>().fetch_all(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn map_leaderboard_selects_each_players_best_by_the_configured_metric() -> anyhow::Result<()> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        sqlx::query(
+            "INSERT INTO users (id, username, safe_username, password_hash)
+             VALUES (11, 'One', 'one', ''), (12, 'Two', 'two', ''), (13, 'Three', 'three', '')",
+        )
+        .execute(&pool)
+        .await?;
+        let user: User = sqlx::query_as("SELECT * FROM users WHERE id = 11")
+            .fetch_one(&pool)
+            .await?;
+
+        for (mode, mods) in [(0, 0), (4, 128), (8, 8192)] {
+            sqlx::query(
+                "INSERT INTO scores (map_md5, mode, mods, userid, score, pp, status)
+                 VALUES ('map', ?1, ?2, 11, 100, 30, 2),
+                        ('map', ?1, ?2, 11, 300, 10, 1),
+                        ('map', ?1, ?2, 12, 200, 40.6, 2),
+                        ('map', ?1, ?2, 13, 200, 25, 2),
+                        ('map', ?1, ?2, 13, 500, 60, 0)",
+            )
+            .bind(mode)
+            .bind(mods)
+            .execute(&pool)
+            .await?;
+
+            for view in [1, 2] {
+                let ranking = |rows: &[LeaderRow]| {
+                    rows.iter()
+                        .map(|row| (row.userid, row.score, row.rank))
+                        .collect::<Vec<_>>()
+                };
+                let by_score = leaderboard_rows(&pool, "map", mode, &user, view, mods, true).await?;
+                let by_pp = leaderboard_rows(&pool, "map", mode, &user, view, mods, false).await?;
+                assert_eq!(ranking(&by_score), [(11, 300, 1), (12, 200, 2), (13, 200, 2)]);
+                assert_eq!(ranking(&by_pp), [(12, 200, 1), (11, 100, 2), (13, 200, 3)]);
+                let points = score_listing(&by_score[0], false);
+                let performance = score_listing(&by_pp[0], true);
+                assert_eq!(points.split('|').nth(2), Some("300"));
+                assert_eq!(performance.split('|').nth(2), Some("41"));
+            }
+            assert_eq!(map_rank(&pool, "map", mode, 11, true).await, Some(1));
+            assert_eq!(map_rank(&pool, "map", mode, 11, false).await, Some(2));
+            assert_eq!(map_rank(&pool, "map", mode, 14, false).await, None);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_ranked_score_uses_max_points_per_ranked_map() -> anyhow::Result<()> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        sqlx::query("INSERT INTO maps (md5, status) VALUES ('ranked', 2), ('loved', 5)")
+            .execute(&mut *conn).await?;
+        sqlx::query(
+            "INSERT INTO scores (map_md5, userid, score, pp, status, mode)
+             VALUES ('ranked', 11, 800, 110, 2, 4), ('ranked', 11, 1000, 100, 1, 4),
+                    ('ranked', 11, 1200, 0, 0, 4), ('loved', 11, 2000, 200, 2, 4)",
+        )
+        .execute(&mut *conn).await?;
+        store_recomputed_stats(&mut conn, 11, 4, true).await?;
+        drop(conn);
+        let stats = fetch_stats(&pool, 11, 4).await;
+        assert_eq!((stats.rscore, stats.pp), (1000, 110.0));
+
+        sqlx::query("UPDATE stats SET rscore = 800 WHERE userid = 11 AND mode = 4")
+            .execute(&pool).await?;
+        sqlx::query("PRAGMA user_version = 4").execute(&pool).await?;
+        crate::local_server::prepare_score_modes(&crate::config::Config::from_env(), &pool).await?;
+        let upgraded = fetch_stats(&pool, 11, 4).await;
+        assert_eq!((upgraded.rscore, upgraded.pp), (1000, 110.0));
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,10 +1168,11 @@ pub(crate) async fn store_recomputed_stats(
     mode: i64,
     local: bool,
 ) -> Result<(), sqlx::Error> {
-    let (plays, playtime, acc, max_combo, total_hits): (i64, i64, f64, i64, i64) = sqlx::query_as(
+    let (plays, playtime, acc, max_combo, total_hits, tscore): (i64, i64, f64, i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(play_time), 0), COALESCE(AVG(acc), 0.0), \
              COALESCE(MAX(max_combo), 0), \
-             COALESCE(SUM(n300 + n100 + n50 + ngeki + nkatu + nmiss), 0) \
+             COALESCE(SUM(n300 + n100 + n50 + ngeki + nkatu + nmiss), 0), \
+             COALESCE(SUM(score), 0) \
              FROM scores WHERE userid = ? AND mode = ? AND status IN (1, 2)",
     )
     .bind(user_id)
@@ -1043,25 +1180,9 @@ pub(crate) async fn store_recomputed_stats(
     .fetch_one(&mut *conn)
     .await?;
 
-    let mut pp: f64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(pp), 0.0) FROM scores WHERE userid = ? AND mode = ? AND status = 2",
-    )
-    .bind(user_id)
-    .bind(mode)
-    .fetch_one(&mut *conn)
-    .await?;
-
-    let mut rscore: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(score), 0) FROM scores WHERE userid = ? AND mode = ? AND status = 2",
-    )
-    .bind(user_id)
-    .bind(mode)
-    .fetch_one(&mut *conn)
-    .await?;
-
-    if local {
-        let ranked: Vec<(f64, i64)> = sqlx::query_as(
-            "SELECT s.pp, s.score FROM scores s JOIN maps m ON m.md5 = s.map_md5
+    let (pp, rscore) = if local {
+        let ranked: Vec<f64> = sqlx::query_scalar(
+            "SELECT s.pp FROM scores s JOIN maps m ON m.md5 = s.map_md5
              WHERE s.userid = ? AND s.mode = ? AND s.status = 2 AND m.status IN (2, 3)
              ORDER BY s.pp DESC, s.id",
         )
@@ -1069,20 +1190,33 @@ pub(crate) async fn store_recomputed_stats(
         .bind(mode)
         .fetch_all(&mut *conn)
         .await?;
-        rscore = ranked.iter().map(|(_, score)| score).sum();
-        pp = ranked
+        let pp: f64 = ranked
             .iter()
             .enumerate()
-            .map(|(index, (pp, _))| pp * crate::local_server::score_weight(index))
+            .map(|(index, pp)| pp * crate::local_server::score_weight(index))
             .sum();
-    }
-
-    let tscore: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(score), 0) FROM scores WHERE userid = ? AND mode = ? AND status IN (1, 2)")
-            .bind(user_id)
-            .bind(mode)
-            .fetch_one(&mut *conn)
-            .await?;
+        let rscore: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(best_score), 0) FROM (
+                SELECT MAX(s.score) AS best_score FROM scores s JOIN maps m ON m.md5 = s.map_md5
+                WHERE s.userid = ? AND s.mode = ? AND s.status IN (1, 2) AND m.status IN (2, 3)
+                GROUP BY s.map_md5
+             )",
+        )
+        .bind(user_id)
+        .bind(mode)
+        .fetch_one(&mut *conn)
+        .await?;
+        (pp, rscore)
+    } else {
+        sqlx::query_as(
+            "SELECT COALESCE(MAX(pp), 0.0), COALESCE(SUM(score), 0)
+             FROM scores WHERE userid = ? AND mode = ? AND status = 2",
+        )
+        .bind(user_id)
+        .bind(mode)
+        .fetch_one(&mut *conn)
+        .await?
+    };
 
     let (xh, x, sh, s, a): (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT \
@@ -1098,23 +1232,17 @@ pub(crate) async fn store_recomputed_stats(
     .fetch_one(&mut *conn)
     .await?;
 
-    let rank: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM stats WHERE mode = ? AND pp > ?")
-        .bind(mode)
-        .bind(pp)
-        .fetch_one(&mut *conn)
-        .await?;
-
     sqlx::query(
         "INSERT INTO stats (userid, mode, tscore, rscore, pp, plays, playtime, acc, max_combo, \
          total_hits, xh_count, x_count, sh_count, s_count, a_count, rank, country_rank) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0) \
          ON CONFLICT(userid, mode) DO UPDATE SET \
          tscore = excluded.tscore, rscore = excluded.rscore, pp = excluded.pp, \
          plays = excluded.plays, playtime = excluded.playtime, acc = excluded.acc, \
          max_combo = excluded.max_combo, total_hits = excluded.total_hits, \
          xh_count = excluded.xh_count, x_count = excluded.x_count, \
          sh_count = excluded.sh_count, s_count = excluded.s_count, \
-         a_count = excluded.a_count, rank = excluded.rank",
+         a_count = excluded.a_count",
     )
     .bind(user_id)
     .bind(mode)
@@ -1131,13 +1259,15 @@ pub(crate) async fn store_recomputed_stats(
     .bind(sh)
     .bind(s)
     .bind(a)
-    .bind(rank)
     .execute(&mut *conn)
     .await?;
 
     sqlx::query(
-        "UPDATE stats SET rank = (SELECT COUNT(*) + 1 FROM stats s2 WHERE s2.mode = stats.mode AND s2.pp > stats.pp) \
-         WHERE mode = ?",
+        "WITH ranked AS (
+             SELECT userid, RANK() OVER (ORDER BY pp DESC) AS place FROM stats WHERE mode = ?1
+         )
+         UPDATE stats SET rank = ranked.place FROM ranked
+         WHERE stats.mode = ?1 AND stats.userid = ranked.userid AND stats.rank <> ranked.place",
     )
     .bind(mode)
     .execute(&mut *conn)
@@ -1363,23 +1493,30 @@ pub(super) async fn submit(
             .fetch_one(&state.pool)
             .await
         {
-            Ok(score) if score.status != 0 => score,
-            Ok(_) => return text("error: no"),
+            Ok(score) => score,
             Err(error) => {
                 tracing::warn!(%error, score_id, "could not load accepted score");
                 return empty();
             }
         };
         let stats = fetch_stats(&state.pool, user.id, stored.mode).await;
-        let rank = map_rank(&state.pool, &map.md5, stored.mode, stored.pp, stored.score).await;
+        let passed = stored.status != 0;
         super::bancho::publish_completed_score(
             &state,
             user.id as i32,
             &map.md5,
             stored.mode,
+            passed,
             &stats,
         )
         .await;
+        if !passed {
+            return text("error: no");
+        }
+        let rank = map_rank(
+            &state.pool, &map.md5, stored.mode, user.id,
+            state.config.leaderboard_uses_score(stored.mode),
+        ).await;
         return submission_response(
             &state,
             &map,
@@ -1451,9 +1588,26 @@ pub(super) async fn submit(
             .unwrap_or(true);
 
     let previous_stats = fetch_stats(&state.pool, user.id, mode).await;
-    let map_rank_before = match &previous_best {
-        Some(best) => Some(map_rank(&state.pool, &map.md5, mode, best.pp, best.score).await),
-        None => None,
+    let by_score = state.config.leaderboard_uses_score(mode);
+    let previous_best = if by_score {
+        sqlx::query_as::<_, Score>(
+            "SELECT * FROM scores WHERE map_md5 = ? AND userid = ? AND mode = ? AND status IN (1, 2)
+             ORDER BY score DESC, id LIMIT 1",
+        )
+        .bind(&map.md5)
+        .bind(user.id)
+        .bind(mode)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+    } else {
+        previous_best
+    };
+    let map_rank_before = if previous_best.is_some() {
+        map_rank(&state.pool, &map.md5, mode, user.id, by_score).await
+    } else {
+        None
     };
 
     let mut transaction = match state.pool.begin().await {
@@ -1599,22 +1753,23 @@ pub(super) async fn submit(
         recompute_stats(&state.pool, user.id, mode).await
     };
 
-    if !passed {
-        return text("error: no");
-    }
-
     if state.config.managed_local {
         super::bancho::publish_completed_score(
             &state,
             user.id as i32,
             &map.md5,
             mode,
+            passed,
             &current_stats,
         )
         .await;
     }
 
-    let map_rank_after = map_rank(&state.pool, &map.md5, mode, pp_value, score_value).await;
+    if !passed {
+        return text("error: no");
+    }
+
+    let map_rank_after = map_rank(&state.pool, &map.md5, mode, user.id, by_score).await;
 
     submission_response(
         &state,
@@ -1645,7 +1800,7 @@ struct SubmissionChart<'a> {
     pp_value: f64,
     previous_best: Option<&'a Score>,
     map_rank_before: Option<i64>,
-    map_rank_after: i64,
+    map_rank_after: Option<i64>,
     previous_stats: &'a UserStats,
     current_stats: &'a UserStats,
     new_score: bool,
@@ -1674,7 +1829,7 @@ async fn submission_response(
         chart_entry(
             "rank",
             map_rank_before.map(chart_value_i64),
-            chart_value_i64(map_rank_after),
+            map_rank_after.map(chart_value_i64).unwrap_or_default(),
         ),
         chart_entry(
             "rankedScore",

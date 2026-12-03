@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorId {
+    Auto,
     #[default]
     OsuDirect,
     Beatconnect,
@@ -18,7 +19,8 @@ pub enum MirrorId {
 }
 
 impl MirrorId {
-    pub const ALL: [MirrorId; 6] = [
+    pub const ALL: [MirrorId; 7] = [
+        MirrorId::Auto,
         MirrorId::OsuDirect,
         MirrorId::Beatconnect,
         MirrorId::Sayobot,
@@ -29,6 +31,7 @@ impl MirrorId {
 
     pub fn key(self) -> &'static str {
         match self {
+            MirrorId::Auto => "auto",
             MirrorId::OsuDirect => "osu_direct",
             MirrorId::Beatconnect => "beatconnect",
             MirrorId::Sayobot => "sayobot",
@@ -44,6 +47,7 @@ impl MirrorId {
 
     pub fn label(self) -> &'static str {
         match self {
+            MirrorId::Auto => "Auto",
             MirrorId::OsuDirect => "osu.direct",
             MirrorId::Beatconnect => "Beatconnect",
             MirrorId::Sayobot => "Sayobot",
@@ -55,6 +59,7 @@ impl MirrorId {
 
     pub fn template(self) -> &'static str {
         match self {
+            MirrorId::Auto => "",
             MirrorId::OsuDirect => "https://osu.direct/api/d/{id}",
             MirrorId::Beatconnect => "https://beatconnect.io/b/{id}",
             MirrorId::Sayobot => "https://dl.sayobot.cn/beatmaps/download/{variant}/{id}",
